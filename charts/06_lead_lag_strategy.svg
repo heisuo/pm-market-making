@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="580" viewBox="0 0 1040 580">
+<defs>
+  <marker id="arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563EB"/>
+  </marker>
+  <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="#EF4444"/>
+  </marker>
+  <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="#D97706"/>
+  </marker>
+  <marker id="arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <path d="M 0 1 L 10 5 L 0 9 z" fill="#10B981"/>
+  </marker>
+</defs>
+<rect x="0" y="0" width="1040" height="580" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2"/>
+<text x="36" y="42" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="22" font-weight="700" fill="#0F172A">图 6：跨市场 Lead-Lag 做市策略——用 Binance 做“灯塔”在次级交易所避险与定价</text>
+<text x="36" y="66" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="13.5" fill="#475569">当领先所（Binance）先一步启动上涨，做市商根据动态基差立刻上调公允价、撤销旧卖单并抬高报价区间</text>
+<line x1="36" y1="80" x2="1004" y2="80" stroke="#E2E8F0" stroke-width="1.2"/>
+<rect x="90" y="118" width="900" height="347" rx="6" fill="#F8FAFC" stroke="#E2E8F0"/>
+<line x1="90" y1="420.3" x2="990" y2="420.3" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="424.3" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">99.90</text>
+<line x1="90" y1="370.8" x2="990" y2="370.8" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="374.8" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">100.00</text>
+<line x1="90" y1="321.3" x2="990" y2="321.3" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="325.3" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">100.10</text>
+<line x1="90" y1="271.7" x2="990" y2="271.7" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="275.7" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">100.20</text>
+<line x1="90" y1="222.2" x2="990" y2="222.2" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="226.2" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">100.30</text>
+<line x1="90" y1="172.7" x2="990" y2="172.7" stroke="#E2E8F0" stroke-dasharray="4 4"/>
+<text x="80" y="176.7" text-anchor="end" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">100.40</text>
+<line x1="108.0" y1="118" x2="108.0" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="108.0" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">0ms</text>
+<line x1="218.8" y1="118" x2="218.8" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="218.8" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">250ms</text>
+<line x1="329.5" y1="118" x2="329.5" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="329.5" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">500ms</text>
+<line x1="440.3" y1="118" x2="440.3" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="440.3" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">750ms</text>
+<line x1="551.1" y1="118" x2="551.1" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="551.1" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">1000ms</text>
+<line x1="661.8" y1="118" x2="661.8" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="661.8" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">1250ms</text>
+<line x1="772.6" y1="118" x2="772.6" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="772.6" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">1500ms</text>
+<line x1="883.4" y1="118" x2="883.4" y2="465" stroke="#E2E8F0" stroke-dasharray="3 4"/>
+<text x="883.4" y="485" text-anchor="middle" font-family="'Cascadia Code', 'Consolas', 'Courier New', monospace" font-size="11" fill="#475569">1750ms</text>
+<polygon points="108.0,363.3 130.2,363.3 152.3,363.3 174.5,363.3 196.6,363.3 218.8,363.3 240.9,363.3 263.1,363.3 285.2,363.3 307.4,363.3 329.5,341.1 351.7,318.8 373.8,296.5 396.0,274.2 418.2,274.2 440.3,229.7 462.5,207.4 484.6,185.1 506.8,185.1 528.9,185.1 551.1,185.1 573.2,185.1 595.4,185.1 617.5,185.1 639.7,185.1 661.8,185.1 684.0,185.1 706.2,216.8 728.3,216.8 750.5,248.5 772.6,248.5 794.8,280.2 816.9,280.2 839.1,311.8 861.2,311.8 883.4,311.8 905.5,311.8 927.7,311.8 949.8,311.8 972.0,311.8 972.0,366.3 949.8,366.3 927.7,366.3 905.5,366.3 883.4,366.3 861.2,366.3 839.1,366.3 816.9,334.6 794.8,334.6 772.6,302.9 750.5,302.9 728.3,271.2 706.2,271.2 684.0,239.6 661.8,239.6 639.7,239.6 617.5,239.6 595.4,239.6 573.2,239.6 551.1,239.6 528.9,239.6 506.8,239.6 484.6,239.6 462.5,261.8 440.3,284.1 418.2,328.7 396.0,328.7 373.8,351.0 351.7,373.3 329.5,395.5 307.4,417.8 285.2,417.8 263.1,417.8 240.9,417.8 218.8,417.8 196.6,417.8 174.5,417.8 152.3,417.8 130.2,417.8 108.0,417.8" fill="#D1FAE5" opacity="0.35"/>
+<polyline fill="none" stroke="#EF4444" stroke-width="2" stroke-dasharray="5 3" points="108.0,363.3 130.2,363.3 130.2,363.3 152.3,363.3 152.3,363.3 174.5,363.3 174.5,363.3 196.6,363.3 196.6,363.3 218.8,363.3 218.8,363.3 240.9,363.3 240.9,363.3 263.1,363.3 263.1,363.3 285.2,363.3 285.2,363.3 307.4,363.3 307.4,363.3 329.5,363.3 329.5,341.1 351.7,341.1 351.7,318.8 373.8,318.8 373.8,296.5 396.0,296.5 396.0,274.2 418.2,274.2 418.2,274.2 440.3,274.2 440.3,229.7 462.5,229.7 462.5,207.4 484.6,207.4 484.6,185.1 506.8,185.1 506.8,185.1 528.9,185.1 528.9,185.1 551.1,185.1 551.1,185.1 573.2,185.1 573.2,185.1 595.4,185.1 595.4,185.1 617.5,185.1 617.5,185.1 639.7,185.1 639.7,185.1 661.8,185.1 661.8,185.1 684.0,185.1 684.0,185.1 706.2,185.1 706.2,216.8 728.3,216.8 728.3,216.8 750.5,216.8 750.5,248.5 772.6,248.5 772.6,248.5 794.8,248.5 794.8,280.2 816.9,280.2 816.9,280.2 839.1,280.2 839.1,311.8 861.2,311.8 861.2,311.8 883.4,311.8 883.4,311.8 905.5,311.8 905.5,311.8 927.7,311.8 927.7,311.8 949.8,311.8 949.8,311.8 972.0,311.8 972.0,311.8"/>
+<polyline fill="none" stroke="#10B981" stroke-width="2" stroke-dasharray="5 3" points="108.0,417.8 130.2,417.8 130.2,417.8 152.3,417.8 152.3,417.8 174.5,417.8 174.5,417.8 196.6,417.8 196.6,417.8 218.8,417.8 218.8,417.8 240.9,417.8 240.9,417.8 263.1,417.8 263.1,417.8 285.2,417.8 285.2,417.8 307.4,417.8 307.4,417.8 329.5,417.8 329.5,395.5 351.7,395.5 351.7,373.3 373.8,373.3 373.8,351.0 396.0,351.0 396.0,328.7 418.2,328.7 418.2,328.7 440.3,328.7 440.3,284.1 462.5,284.1 462.5,261.8 484.6,261.8 484.6,239.6 506.8,239.6 506.8,239.6 528.9,239.6 528.9,239.6 551.1,239.6 551.1,239.6 573.2,239.6 573.2,239.6 595.4,239.6 595.4,239.6 617.5,239.6 617.5,239.6 639.7,239.6 639.7,239.6 661.8,239.6 661.8,239.6 684.0,239.6 684.0,239.6 706.2,239.6 706.2,271.2 728.3,271.2 728.3,271.2 750.5,271.2 750.5,302.9 772.6,302.9 772.6,302.9 794.8,302.9 794.8,334.6 816.9,334.6 816.9,334.6 839.1,334.6 839.1,366.3 861.2,366.3 861.2,366.3 883.4,366.3 883.4,366.3 905.5,366.3 905.5,366.3 927.7,366.3 927.7,366.3 949.8,366.3 949.8,366.3 972.0,366.3 972.0,366.3"/>
+<polyline fill="none" stroke="#2563EB" stroke-width="3" points="108.0,370.8 130.2,367.2 152.3,365.8 174.5,367.4 196.6,371.1 218.8,374.5 240.9,375.7 263.1,373.9 285.2,370.2 307.4,366.8 329.5,348.5 351.7,326.2 373.8,303.9 396.0,281.6 418.2,259.4 440.3,237.1 462.5,214.8 484.6,192.5 506.8,199.1 528.9,193.8 551.1,187.6 573.2,185.1 595.4,188.2 617.5,194.6 639.7,199.4 661.8,199.0 684.0,208.4 706.2,224.2 728.3,240.1 750.5,255.9 772.6,271.7 794.8,287.6 816.9,303.4 839.1,319.3 861.2,318.6 883.4,323.4 905.5,326.2 927.7,324.4 949.8,319.8 972.0,316.5"/>
+<polyline fill="none" stroke="#D97706" stroke-width="2.6" points="108.0,390.6 130.2,390.6 152.3,390.6 174.5,390.6 196.6,387.0 218.8,385.6 240.9,387.2 263.1,390.9 285.2,394.3 307.4,395.5 329.5,393.7 351.7,390.0 373.8,386.7 396.0,368.3 418.2,346.0 440.3,323.7 462.5,301.5 484.6,279.2 506.8,256.9 528.9,234.6 551.1,212.3 573.2,218.9 595.4,213.6 617.5,207.4 639.7,204.9 661.8,208.0 684.0,214.4 706.2,219.2 728.3,218.8 750.5,228.2 772.6,244.0 794.8,259.9 816.9,275.7 839.1,291.5 861.2,307.4 883.4,323.2 905.5,339.1 927.7,338.4 949.8,343.2 972.0,346.0"/>
+<circle cx="329.5" cy="348.5" r="6.5" fill="#2563EB" stroke="#FFFFFF" stroke-width="2"/>
+<line x1="329.5" y1="348.5" x2="329.5" y2="341.1" stroke="#EF4444" stroke-width="2" marker-end="url(#arrow-red)"/>
+<rect x="149.5" y="290.5" width="175" height="44" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.3"/>
+<text x="237.5" y="308.5" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2563EB">触发 Lead-Lag 撤单！</text>
+<text x="237.5" y="325.5" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="10.8" fill="#334155">提前 150ms 抬高卖单防被打穿</text>
+<rect x="106" y="128" width="770" height="30" rx="6" fill="#FFFFFF" stroke="#CBD5E1"/>
+<text x="118" y="148" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#2563EB">━ 领先所 Binance 价格</text>
+<text x="285" y="148" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#D97706">━ 目标所 Lighter 盘口（滞后 ~150ms）</text>
+<text x="555" y="148" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#EF4444">╍ 做市商阶梯卖单 Ask</text>
+<text x="720" y="148" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#10B981">╍ 做市商阶梯买单 Bid</text>
+<rect x="36" y="496" width="968" height="48" rx="8" fill="#DBEAFE" stroke="#2563EB"/>
+<text x="54" y="517" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0F172A">核心公式：目标所公允价 = 领先所中间价 + 动态基差 EWMA(目标所 - 领先所)</text>
+<text x="54" y="535" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.8" fill="#334155">注意图中做市商报价呈“阶梯状”而非连续跟随：这是配合“改单死区（Deadband）”减少无效撤单、节省 API 限频的典型工程技巧。</text>
+<text x="36" y="562" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', Arial, sans-serif" font-size="11.5" fill="#94A3B8">说明：Lead-Lag 策略的成败取决于三点：领先所选得准、基差跟踪稳、以及你撤单的速度比对手吃单更快。</text>
+</svg>

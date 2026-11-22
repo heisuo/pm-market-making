@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+/data/
+/data_*_phase0/
+/outputs/
+/docs/CLIENT_*.md
+*.pem
+*.key
+*.part
+*.etag
+*.headers
+__pycache__/
+*.pyc
