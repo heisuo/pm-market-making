@@ -90,7 +90,7 @@ fn phi_cdf(x: f64) -> f64 {
     0.5 * libm::erfc(-x * std::f64::consts::FRAC_1_SQRT_2)
 }
 
-fn norm_inv(p: f64) -> f64 {
+pub(crate) fn norm_inv(p: f64) -> f64 {
     const A: [f64; 6] = [
         -3.969_683_028_665_376e1,
         2.209_460_984_245_205e2,

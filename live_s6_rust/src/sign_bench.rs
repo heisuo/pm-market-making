@@ -227,6 +227,38 @@ impl OrderHasher {
         keccak(&encoded)
     }
 
+    /// Returns the V2 exchange order hash separately from the EOA signing digest.
+    pub fn signature_v2(&self, key: &SigningKey, order: &OrderV2) -> Result<String> {
+        if order.core.signature_type != 3 {
+            return Ok(format!(
+                "0x{}",
+                hex::encode(sign(key, &self.digest_v2(order))?)
+            ));
+        }
+        ensure!(
+            order.core.maker == order.core.signer,
+            "1271 maker/signer mismatch"
+        );
+        let contents = self.struct_v2(order);
+        let mut type_string = b"TypedDataSign(Order contents,string name,string version,uint256 chainId,address verifyingContract,bytes32 salt)".to_vec();
+        type_string.extend_from_slice(ORDER_V2);
+        let wrapper = keccak_words(&[
+            keccak(&type_string),
+            contents,
+            keccak(b"DepositWallet"),
+            keccak(b"1"),
+            uint(137),
+            address_word(order.core.signer),
+            [0; 32],
+        ]);
+        let mut signature = Vec::with_capacity(317);
+        signature.extend_from_slice(&sign(key, &self.digest(wrapper))?);
+        signature.extend_from_slice(&self.domain_separator);
+        signature.extend_from_slice(&contents);
+        signature.extend_from_slice(ORDER_V2);
+        signature.extend_from_slice(&(ORDER_V2.len() as u16).to_be_bytes());
+        Ok(format!("0x{}", hex::encode(signature)))
+    }
     pub fn digest_v2(&self, order: &OrderV2) -> Word {
         self.digest(self.struct_v2(order))
     }
@@ -432,6 +464,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn poly_1271_matches_both_official_golden_vectors() {
+        let (key, v1) = fixture().unwrap();
+        let signer = [0x11; 20];
+        let order = OrderV2 {
+            core: CoreOrder {
+                salt: uint(123456789),
+                maker: signer,
+                signer,
+                signature_type: 3,
+                ..v1.core
+            },
+            timestamp: uint(1795342000000),
+            metadata: [0; 32],
+            builder: [0; 32],
+        };
+        for (neg, expected) in [(false, "0x9b90be46ce957d87c671aa3cf23bb7bfb2b253e02273e68e5ad3179fd1f9920b2a50b27cb84d0bdeb8fe3708da16325d25a5d0cf8d479d2282af742f920279c31c3264e159346253e26a64e00b69032db0e7d32f94628de3e6eecb50304d7af3d21858f45666d35139dfda3dbd3675f7d28ccd71eeb40d53193135fa1b69d780a44f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba"), (true, "0xf59ff9dd911271eb05c43c99aa56839494aefe7960cbd7b9df87b84a4c23048958a81e7a6209df8f7433f01d45340edb8734c286c999d77875f77b1242e9bf831c9b858f53327b0bd13af8ec14cfb35234fb9eb7b0504d1a4e61f433840d30e81a1858f45666d35139dfda3dbd3675f7d28ccd71eeb40d53193135fa1b69d780a44f726465722875696e743235362073616c742c61646472657373206d616b65722c61646472657373207369676e65722c75696e7432353620746f6b656e49642c75696e74323536206d616b6572416d6f756e742c75696e743235362074616b6572416d6f756e742c75696e743820736964652c75696e7438207369676e6174757265547970652c75696e743235362074696d657374616d702c62797465733332206d657461646174612c62797465733332206275696c6465722900ba")] {
+            let got = OrderHasher::v2(neg).signature_v2(&key, &order).unwrap();
+            assert_eq!(got.len(), 636);
+            assert_eq!(got, expected);
+        }
+    }
     #[test]
     fn decimal_word_checks_full_width_and_overflow() {
         assert_eq!(

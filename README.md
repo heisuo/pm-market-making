@@ -1,59 +1,88 @@
-# 高频量化做市（HFT Market Making）可视化入门手册
+# Polymarket BTC-15m 高频 Lead-Lag 做市研究与 Rust 实盘引擎
 
-本目录是一个面向**量化做市新手**的图解教程与仿真实验区，结合 nimer 在 Lighter（200ms 延迟、40 req/min 限频）三个月实战复盘的真实经验，用 **8 张高分辨率矢量图（SVG） + 多张 Mermaid 架构/时序图 + 可复现 Python 仿真脚本**，帮你从零建立高频做市的完整认知框架。
+本项目聚焦 **Polymarket 15 分钟二元预测市场（`btc-15m` / `sol-15m`）** 的跨所 Lead-Lag 微观结构研究、全量盘口零抽样回测验证，以及基于 Rust 实现的低延迟生产级实盘引擎（`live_s6_rust`）。
 
 ---
 
-## 一、推荐阅读顺序与文档目录
+## 一、核心策略与实盘架构（V4.1）
 
-| 章节 | 文件路径 | 核心内容 | 内嵌图表 |
+- **单灯塔低延迟公平价定价**：以 Deribit `BTC-PERPETUAL` L1 为核心灯塔信号，结合 5 秒实时动态波动率估计与二元期权 Delta 映射计算 Polymarket 公允价，并叠加 250ms / 500ms 短窗口动量项与波动率自适应机制门控。
+- **双币零做空执行闭环（Taker-to-Maker）**：
+  - 开仓侧采用宽点差过滤（`Max3c`）、`DynL1_50%` 盘口深度自适应下单量与到期倒计时禁开仓窗口；看多/看空信号分别映射到 `Up` / `Down` Token 执行 `FAK` 吃单；
+  - 成交后即时挂出 0% 手续费 `GTX` Post-Only 止盈单（基准目标 `+1.8¢`，并随盘口变化、700ms 反向防护盾 `shield` 与超时机制动态收敛）。
+- **生产级 Rust 实盘引擎（`live_s6_rust/`）**：
+  - 原生实现 Polymarket **CLOB V2 + `POLY_1271`（Solady ERC-7739）** 签名、整数精度金额换算与 `rustls` HTTP/2 + 独立 Tokio WebSocket 通道（零 OpenSSL 依赖）；
+  - 内置 R1–R8 硬风控熔断（单日回撤上限、行情/用户流断流自动全撤、15m 换场保护、`pUSD` 余额与链上结算退避、`.session.lock` 脏退出保护）；
+  - 内置非阻塞 **PushPlus App 推送**（启停汇报、每小时盈亏简报、熔断与异常人工介入告警）。
+
+---
+
+## 二、研究与实证报告目录
+
+| 编号 | 报告文件 | 核心内容 | 关键实证图表 |
 | :--- | :--- | :--- | :--- |
-| **第 1 篇** | [01-基本原理与微观结构.md](docs/01-基本原理与微观结构.md) | 订单簿、Maker/Taker、买卖价差、毒流量、库存风险与 Markout 诊断 | 图 1、图 2、图 3 + 做市闭环图 |
-| **第 2 篇** | [02-核心数学模型-AS与库存管理.md](docs/02-核心数学模型-AS与库存管理.md) | Avellaneda-Stoikov 公式直觉、GLFT 稳态改写、真实仿真对比 | 图 4、图 5 + 参数调优对照 |
-| **第 3 篇** | [03-六大常用做市策略详解.md](docs/03-六大常用做市策略详解.md) | 纯库存、Lead-Lag、跨所对冲、微观 Alpha、防守型限频调度、返佣策略 | 图 6、图 7 + 策略选型树 & 对冲时序图 |
-| **第 4 篇** | [04-从0到1工程架构与Lighter实战复盘.md](docs/04-从0到1工程架构与Lighter实战复盘.md) | 完整系统架构、订单状态机、带延迟回测、5 条硬风控、Lighter 复盘拆解 | 图 8 + 系统架构图 & OMS 状态机 |
-| **第 5 篇（实证）** | [05-30天真实盘口回测分析报告-Polymarket与Predictfun.md](docs/05-30天真实盘口回测分析报告-Polymarket与Predictfun.md) | 30 天 9.75 GB 真实数据 + `pm-hftbacktest` 基础模型（M1–M6）回测与消融诊断 | 实证图 1–6（`docs/images/bt_*.png`） |
-| **第 6 篇（正收益策略）** | [06-正收益预测市场做市策略设计与30天盲测报告.md](docs/06-正收益预测市场做市策略设计与30天盲测报告.md) | Binance 50ms Lead-Lag + 二元 Gamma 自适应 + Pure Maker TTL / Taker-to-Maker 30 天 IS vs OOS 盲测 | V3 实证图 1–4（`docs/images/v3_*.png`） |
-| **第 7 篇（100% 全量）** | [07-30天100%全量无抽样回测报告.md](docs/07-30天100%全量无抽样回测报告.md) | 零抽样全量 5,742 场（`btc-15m` 2,871 场 + `sol-15m` 2,871 场）、阿姆斯特丹/都柏林跨洋分腿延迟与 Taker Hold 压测 | 全量实证图 1–4（`docs/images/full30d_*.png`） |
-| **第 8 篇（实盘计划书）** | [08-S6实盘架构与工程落地计划书.md](docs/08-S6实盘架构与工程落地计划书.md) | `S6` 生产级 Rust 架构、都柏林合规机房、6 项延迟探针（T1–T6）、8 道硬风控、真实 Deribit/Coinbase L1 验证与四阶段灰度路线 | 系统拓扑图 & 实证图 5 |
-| **第 9 篇（半年全量）** | [09-半年183天17558场全量回测与V4.1机制自适应报告.md](docs/09-半年183天17558场全量回测与V4.1机制自适应报告.md) | 半年 183 天 17,558 场零抽样全量压测、8~9 月盘口提速风暴法医复盘、V4.1 自适应波动率 + 8h 因果门控把回撤砍掉 96% | 半年实证图 1–3（`docs/images/m6_*.png`） |
-| **第 10 篇（服务器实测）** | [10-爱尔兰95x服务器Phase0实测验收报告.md](docs/10-爱尔兰95x服务器Phase0实测验收报告.md) | 爱尔兰 9950X 服务器（`83.138.13.67`）T1–T5a 实测验收、522 万条真流多所领先验证、Rust 探针部署与合规核验 | 实测图 1–2（`docs/images/ie_server_phase0_*.png`） |
-| **全景图谱** | [visual_handbook.html](visual_handbook.html) | 双击用浏览器直接打开，一页式浏览全部 8 张高清矢量图与要点总结 | 全部 8 张 SVG |
+| **05** | [05-30天真实盘口回测分析报告-Polymarket与Predictfun.md](docs/05-30天真实盘口回测分析报告-Polymarket与Predictfun.md) | 30 天真实盘口数据 + `pm-hftbacktest` 基础做市模型（M1–M6）回测与毒流量消融诊断 | `docs/images/bt_*.png` |
+| **06** | [06-正收益预测市场做市策略设计与30天盲测报告.md](docs/06-正收益预测市场做市策略设计与30天盲测报告.md) | 跨所 Lead-Lag + 二元 Gamma 自适应 + Pure Maker TTL / Taker-to-Maker 30 天 IS vs OOS 盲测 | `docs/images/v3_*.png` |
+| **07** | [07-30天100%全量无抽样回测报告.md](docs/07-30天100%全量无抽样回测报告.md) | 零抽样全量 5,742 场（`btc-15m` + `sol-15m`）、欧洲跨机房分腿延迟与 Taker Hold 压测 | `docs/images/full30d_*.png` |
+| **08** | [08-S6实盘架构与工程落地计划书.md](docs/08-S6实盘架构与工程落地计划书.md) | `S6` 生产级 Rust 系统拓扑、T1–T6 延迟验收口径、R1–R8 硬风控、真实多所 L1 校准与四阶段灰度方案 | `docs/images/full30d_05_*.png` |
+| **09** | [09-半年183天17558场全量回测与V4.1机制自适应报告.md](docs/09-半年183天17558场全量回测与V4.1机制自适应报告.md) | 半年 183 天 17,558 场零抽样全量回测、盘口提速风暴复盘与 V4.1 自适应机制门控（回撤降幅 96%） | `docs/images/m6_*.png` |
+| **10** | [10-爱尔兰95x服务器Phase0实测验收报告.md](docs/10-爱尔兰95x服务器Phase0实测验收报告.md) | 爱尔兰 9950X 节点 T1–T5a 实测验收、522 万条实时流多所领先验证、Rust 探针部署与合规核验 | `docs/images/ie_server_phase0_*.png` |
+| **11** | [11-瑞士苏黎世AWS服务器Phase0实测验收报告.md](docs/11-瑞士苏黎世AWS服务器Phase0实测验收报告.md) | 瑞士苏黎世 AWS 节点 960 秒 Phase 0 验收、爱尔兰头对头延迟对比、50ms 因果回放与节点评估 | `docs/images/ch_server_phase0_*.png` |
 
 ---
 
-## 二、8 张核心矢量图一览
+## 三、项目目录结构
 
-1. **订单簿结构与微价格**：[charts/01_orderbook_and_spread.svg](charts/01_orderbook_and_spread.svg)
-2. **200ms 延迟下毒流量收割全过程**：[charts/02_adverse_selection_200ms.svg](charts/02_adverse_selection_200ms.svg)
-3. **健康做市 vs 毒流量 vs 返佣型的 Markout 曲线**：[charts/03_markout_curves.svg](charts/03_markout_curves.svg)
-4. **Avellaneda-Stoikov：库存偏斜（Skew）与波动率价差（Spread）**：[charts/04_as_inventory_skew.svg](charts/04_as_inventory_skew.svg)
-5. **蒙特卡洛真实仿真：纯对称挂单 vs AS 库存偏斜策略**：[charts/05_as_simulation_comparison.svg](charts/05_as_simulation_comparison.svg)
-6. **跨市场 Lead-Lag（Binance 灯塔 vs Lighter 跟随）动态报价**：[charts/06_lead_lag_strategy.svg](charts/06_lead_lag_strategy.svg)
-7. **40 req/min 限频预算管理（死区过滤 + 应急额度预留）**：[charts/07_rate_limit_budgeting.svg](charts/07_rate_limit_budgeting.svg)
-8. **做市红利生命周期与 Alpha 衰减（Lighter 三个月内卷复盘）**：[charts/08_mm_lifecycle_and_decay.svg](charts/08_mm_lifecycle_and_decay.svg)
-
----
-
-## 三、自己动手改参数重跑仿真
-
-所有图表均由零外部依赖的纯 Python 脚本 [scripts/generate_charts.py](scripts/generate_charts.py) 生成。你可以直接修改脚本里的参数（例如风险厌恶系数 `gamma`、波动率 `sigma`、价差 `base_half_spread` 或库存偏斜系数 `skew`），运行下方命令即可实时刷新图表：
-
-```powershell
-python scripts/generate_charts.py
-python scripts/render_pngs.py
+```text
+.
+├── docs/                                # 实证研究、全量回测、架构设计与服务器验收报告（05–11）
+│   └── images/                          # 回测权益、容量曲线与 Phase 0 延迟图表
+├── live_s6_rust/                        # 生产级 Rust 实盘与探针引擎（详见 live_s6_rust/README.md）
+│   ├── Cargo.toml / Cargo.lock
+│   ├── SPEC.md / LIVE_SPEC.md           # Phase 0 探针与 V4.1 实盘引擎工程规格书
+│   └── src/
+│       ├── main.rs                      # CLI 入口（bench-sign / bench-rest / probe-ws / auth-probe / live-trade / notify-test）
+│       ├── clob_auth.rs                 # CLOB V2 EIP-712 + POLY_1271（ERC-7739）签名与 L2 HMAC 鉴权
+│       ├── strategy_v41.rs              # V4.1 确定性状态机、动态波动率与止盈定价核心
+│       ├── oms.rs                       # CLOB V2 订单管理、提交/撤单与状态对账
+│       ├── live_feeds.rs                # Deribit L1 / Poly Market L2 / Poly User 独立 WebSocket 通道
+│       ├── live_ledger.rs               # 幂等成交账本、手续费与持仓/日内风控核算
+│       ├── live_runner.rs               # 主事件循环、R1–R8 熔断与换场调度
+│       ├── live_audit.rs                # 阻塞式 CSV/JSON 审计落盘与 .session.lock 保护
+│       ├── notify.rs                    # PushPlus App 非阻塞告警与每小时简报
+│       └── ...                          # Phase 0 基准测试、影子回放与 Gamma 市场发现
+└── scripts/                             # Python 回测、容量压测、执行消融与图表生成脚本
+    ├── run_6m_full_unsampled.py         # 183 天全量无抽样回测入口
+    ├── run_v41_adaptive_6m.py           # V4.1 机制自适应回测
+    ├── backtest_true_capacity_deribit38d.py  # 38 天真实 Deribit L1 深度容量曲线
+    ├── ablate_live_exec_v42.py          # 实盘微资金（5/8/15）执行机制与 2s 结算锁消融
+    └── ...                              # 数据下载、信号诊断与 Phase 0 数据分析脚本
 ```
 
-*(其中 `generate_charts.py` 生成 `charts/*.svg` 矢量源图，`render_pngs.py` 自动导出 2x 高清 `docs/images/*.png` 供所有 Markdown 预览器直接显示。)*
-
 ---
 
-## 四、学习地图总览
+## 四、Rust 引擎快速开始
 
-```mermaid
-flowchart LR
-    S1["1. 读懂盘口与毒流量<br/>(Spread / Toxic Flow / Markout)"] --> S2["2. 掌握库存数学模型<br/>(Avellaneda-Stoikov / Skew)"]
-    S2 --> S3["3. 选择匹配条件的策略<br/>(Lead-Lag / 限频防守 / 跨所对冲)"]
-    S3 --> S4["4. 采集 L2+Trades 数据<br/>搭建带延迟回测引擎"]
-    S4 --> S5["5. 小资金实盘校准<br/>盯紧 Markout 与生命周期衰减"]
+完整参数说明与运维手册请阅读 [live_s6_rust/README.md](live_s6_rust/README.md) 与 [live_s6_rust/LIVE_SPEC.md](live_s6_rust/LIVE_SPEC.md)。
+
+```bash
+cd live_s6_rust
+
+# 1. 运行全套单元、签名黄金向量与协议测试（64 项）
+cargo test --locked
+
+# 2. 编译 Release 版本（纯 rustls，无需 OpenSSL）
+cargo build --release --locked
+
+# 3. 无资金风险 Paper 模拟盘（默认无需 API 凭证）
+./target/release/poly_s6_probe live-trade --duration-sec 900 --out-dir ./paper_out
+
+# 4. 验证 PushPlus App 通知通道（需设置环境变量 PUSHPLUS_TOKEN）
+./target/release/poly_s6_probe notify-test
+
+# 5. 实盘鉴权自检与启动（需注入 POLY_PRIVATE_KEY / POLY_API_* / POLY_FUNDER 等环境变量）
+./target/release/poly_s6_probe auth-probe
+./target/release/poly_s6_probe live-trade --paper=false --duration-sec 86400 --out-dir ./live_out
 ```
+
+> **安全提示**：所有交易私钥、CLOB API 凭证、钱包地址与 PushPlus Token 仅通过运行时环境变量或本地 `.env`（已加入 `.gitignore`）注入，请勿写入代码或提交至仓库。实盘运行前务必使用独立小资金账户完成 `auth-probe` 验证，并在异常退出后检查 `.session.lock` 与账户挂单状态。

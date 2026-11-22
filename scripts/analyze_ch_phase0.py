@@ -281,8 +281,10 @@ def latency_chart(rest, sign, ws, out_dir, rms=(None, None)):
         xx = x + (i-1)*.24
         heights = [pool[key] if pool else np.nan for pool in pools]
         bars = b.bar(xx, heights, width=.22, color=color, label=key.upper())
-        b.bar_label(bars, labels=[f"{h:.1f}" if np.isfinite(h) else "" for h in heights],
-                    rotation=90, padding=3, fontsize=8)
+        annotations = b.bar_label(bars, labels=[f"{h:.1f}" if np.isfinite(h) else "" for h in heights],
+                                  rotation=90, padding=3, fontsize=8)
+        for annotation in annotations:
+            annotation.set_bbox(dict(facecolor="white", edgecolor="none", pad=.55, alpha=.9))
     for xx, pool in zip(x, pools):
         if pool is None:
             b.text(xx, ymax*.13, "无 200", ha="center", fontsize=9)
@@ -315,7 +317,8 @@ def latency_chart(rest, sign, ws, out_dir, rms=(None, None)):
             return f"{v:.2f}" if v is not None else "未测"
         subtitle = (f"{sign['iterations']:,} 次 · {sign['signatures_per_second']:,.0f} 签名/秒\n"
                     f"T1 Chrony RMS：前 {us(rms[0])} / 后 {us(rms[1])} μs · 绿灯 <500 μs")
-        c.text(.02, .99, subtitle, va="top", transform=c.transAxes, fontsize=8.7)
+        c.text(.02, .99, subtitle, va="top", transform=c.transAxes, fontsize=8.7,
+               bbox=dict(facecolor="white", edgecolor="none", pad=1.1, alpha=.94))
     else:
         c.text(.5, .5, "无有效签名数据", ha="center", transform=c.transAxes)
     c.set_xticks(np.arange(len(keys)), [k.title() for k in keys], fontsize=9)

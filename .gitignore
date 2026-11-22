@@ -12,3 +12,21 @@
 *.headers
 __pycache__/
 *.pyc
+
+# Local-only basic tutorial docs & assets (kept locally, excluded from GitHub)
+/docs/01-*.md
+/docs/02-*.md
+/docs/03-*.md
+/docs/04-*.md
+/visual_handbook.html
+/charts/
+/docs/images/01_*.png
+/docs/images/02_*.png
+/docs/images/03_*.png
+/docs/images/04_*.png
+/docs/images/05_*.png
+/docs/images/06_*.png
+/docs/images/07_*.png
+/docs/images/08_*.png
+/scripts/generate_charts.py
+/scripts/render_pngs.py

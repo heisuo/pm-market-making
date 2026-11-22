@@ -1,0 +1,5 @@
+Implemented native, non-blocking PushPlus App notifications in `poly_s6_probe`. `live-trade` now sends Chinese Markdown startup notices, hourly digests, risk alerts, and shutdown reports. PushPlus uses a separate rustls client and a bounded queue; shutdown alerts bypass the queue with a 3-second delivery budget. Without `PUSHPLUS_TOKEN`, `live-trade` makes no PushPlus requests.
+
+**Verified locally:** all 57 tests passed, including the original 47. Both `cargo test --locked` and `cargo build --release --locked` passed with `RUSTFLAGS="-D warnings"`. No dependencies were added.
+
+Set `PUSHPLUS_TOKEN` in the process environment, then run `.\target\release\poly_s6_probe.exe notify-test` and confirm receipt in the App. The CLI confirms [PushPlus accepted the request](https://api.pushplus.plus/api-107783230), not that the phone received it. No live push or trade was made during verification. Use `--notify-interval-sec 0` to disable digests while keeping alerts active.

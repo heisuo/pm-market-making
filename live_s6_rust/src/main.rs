@@ -1,9 +1,17 @@
 mod auth_probe;
+mod clob_auth;
 mod gamma;
+mod live_audit;
+mod live_feeds;
+mod live_ledger;
+mod live_runner;
+mod notify;
+mod oms;
 mod rest_bench;
 mod shadow_v41;
 mod sign_bench;
 mod stats;
+mod strategy_v41;
 mod ws_probe;
 
 use std::{
@@ -37,6 +45,18 @@ enum Command {
     ProbeWs(ws_probe::Args),
     /// Sign locally by default; live orders require explicit opt-in.
     AuthProbe(auth_probe::Args),
+    /// Run the BTC 15m V4.1 engine in paper mode or explicitly enabled live mode.
+    LiveTrade(live_runner::Args),
+    /// Send a one-off PushPlus notification without touching the trading account.
+    NotifyTest {
+        #[arg(long, default_value = "🔔【V4.1通知测试】")]
+        title: String,
+        #[arg(
+            long,
+            default_value = "**PushPlus 通知测试**\n\n如能看到此消息，App 推送已接通。"
+        )]
+        message: String,
+    },
 }
 
 #[tokio::main]
@@ -46,6 +66,12 @@ async fn main() -> Result<()> {
         Command::BenchSign(args) => sign_bench::run(args),
         Command::ProbeWs(args) => ws_probe::run(args).await,
         Command::AuthProbe(args) => auth_probe::run(args).await,
+        Command::LiveTrade(args) => live_runner::run(args).await,
+        Command::NotifyTest { title, message } => {
+            notify::send_once(&title, &message).await?;
+            println!("PushPlus accepted the notification.");
+            Ok(())
+        }
     }
 }
 

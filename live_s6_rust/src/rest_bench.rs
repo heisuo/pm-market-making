@@ -75,7 +75,7 @@ fn response_evidence(reply: &Reply) -> Value {
     json!({
         "status": reply.status, "latency_us": reply.rtt_us, "cf_ray": reply.cf_ray,
         "http_version": reply.http_version,
-        "body": serde_json::from_str::<Value>(&reply.body).unwrap_or_else(|_| json!(reply.body.chars().take(512).collect::<String>()))
+        "body": if reply.status == 200 { serde_json::from_str::<Value>(&reply.body).unwrap_or(Value::Null) } else { json!("[redacted]") }
     })
 }
 
@@ -96,7 +96,7 @@ pub async fn run(args: Args) -> Result<()> {
     .await
     {
         Ok(r) => json!({"status": r.status, "cf_ray": r.cf_ray, "latency_us": r.rtt_us,
-            "body_snippet": r.body.chars().take(512).collect::<String>()}),
+            "body_snippet": "[redacted]"}),
         Err(e) => json!({"error": e.to_string()}),
     };
     println!("Geoblock: {geoblock}");
@@ -179,7 +179,7 @@ pub async fn run(args: Args) -> Result<()> {
                             row.sample_body = Some(r.body);
                         }
                     } else if name == "/fee-rate" && row.sample_body.is_none() {
-                        row.sample_body = Some(r.body);
+                        row.sample_body = Some("[redacted]".into());
                     }
                 }
                 Err(e) => {
