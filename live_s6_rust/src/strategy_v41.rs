@@ -138,6 +138,7 @@ pub struct Config {
     pub dyn_l1_frac: f64,
     pub max_spread_open: f64,
     pub tp_base: f64,
+    pub tp_reprice_ms: u64,
     pub daily_loss_limit: f64,
     pub fee_soft: f64,
     pub fee_hard: f64,
@@ -282,7 +283,7 @@ impl Strategy {
             cfg,
             quote: None,
             vol: Vol::default(),
-            history: VecDeque::with_capacity(32),
+            history: VecDeque::with_capacity(161),
             signal: None,
             slot: None,
             healthy_since: None,
@@ -385,18 +386,39 @@ impl Strategy {
         }
     }
 
+    fn ago(&self, now: i64, lag_us: i64) -> Option<(f64, f64)> {
+        let target = now - lag_us;
+        // The closest point must be one of the two neighbors of the target.
+        let split = self.history.partition_point(|&(ts, _, _)| ts <= target);
+        let past = split
+            .checked_sub(1)
+            .and_then(|i| self.history.get(i))
+            .filter(|&&(ts, _, _)| ts >= target - 250_000);
+        let future = self
+            .history
+            .get(split)
+            .filter(|&&(ts, _, _)| ts <= target + 15_000);
+        match (past, future) {
+            (Some(a), Some(b)) if b.0 - target < target - a.0 => Some(b),
+            (a, b) => a.or(b),
+        }
+        .map(|&(_, d, m)| (d, m))
+    }
+
     fn signal(&mut self, now: i64, rem: f64, mid: Option<f64>) -> Option<Signal> {
+        if self.history.back().is_some_and(|&(ts, _, _)| now < ts) {
+            return self.signal;
+        }
         let (Some(q), Some(mid)) = (self.quote.filter(|q| q.fresh(now)), mid) else {
             self.history.clear();
             return None;
         };
-        if let Some(&(last_ts, _, _)) = self.history.back() {
-            if now <= last_ts || now - last_ts < 25_000 {
-                return self.signal;
-            }
-            if now - last_ts > 500_000 {
-                self.history.clear();
-            }
+        if self
+            .history
+            .back()
+            .is_some_and(|&(ts, _, _)| now - ts > 500_000)
+        {
+            self.history.clear();
         }
         while self
             .history
@@ -405,20 +427,16 @@ impl Strategy {
         {
             self.history.pop_front();
         }
-        self.history.push_back((now, q.mid, mid));
-        let ago = |lag_us: i64| {
-            let target = now - lag_us;
-            let earliest = target - 250_000;
-            self.history
-                .iter()
-                .rev()
-                .find(|&&(ts, _, _)| ts <= target)
-                .filter(|&&(ts, _, _)| ts >= earliest)
-                .map(|&(_, d, m)| (d, m))
-        };
-        let (db250, _) = ago(5 * TICK_US)?;
-        let (db500, old_mid) = ago(10 * TICK_US)?;
-        let (db1000, _) = ago(20 * TICK_US)?;
+        if self
+            .history
+            .back()
+            .is_none_or(|&(ts, _, _)| now - ts >= 10_000)
+        {
+            self.history.push_back((now, q.mid, mid));
+        }
+        let (db250, _) = self.ago(now, 5 * TICK_US)?;
+        let (db500, old_mid) = self.ago(now, 10 * TICK_US)?;
+        let (db1000, _) = self.ago(now, 20 * TICK_US)?;
         let z = norm_inv(mid.clamp(0.05, 0.95));
         let delta = (-0.5 * z * z).exp()
             / (std::f64::consts::TAU.sqrt() * self.vol.sigma() * rem.max(10.0).sqrt());
@@ -681,8 +699,21 @@ impl Strategy {
             if danger[idx] {
                 return Some(Action::CancelOrder(r.id.clone()));
             }
-            if r.order.role == Role::Entry && (now - r.sent_at >= 450_000 || hard || rem <= 75.0) {
-                return Some(Action::CancelOrder(r.id.clone()));
+            if r.order.role == Role::Entry {
+                let dir = if r.order.token == Token::Up {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let active = sig.is_some_and(|s| {
+                    (0.12..=0.88).contains(&s.mid)
+                        && dir * s.s500 >= 0.0075
+                        && dir * s.s250 > 0.0
+                        && self.quote.is_some_and(|q| dir * q.imb > -0.10)
+                });
+                if !active || now - r.sent_at >= 450_000 || hard || rem <= 75.0 {
+                    return Some(Action::CancelOrder(r.id.clone()));
+                }
             }
         }
         let s = sig?;
@@ -788,31 +819,42 @@ impl Strategy {
                     return Some(action);
                 }
             }
-            if now < self.shield_until[usize::from(token == Token::Up)] {
+            if bid >= 99 || now < self.shield_until[usize::from(token == Token::Up)] {
                 continue;
             }
             let raw = if reversal {
-                bid + 1
+                (bid + 1).min(99)
             } else {
                 let desired = f(token) + tp + if token == Token::Up { -skew } else { skew };
-                ((desired * 100.0 - 1e-10).ceil() as i32).max(bid + 1)
+                ((desired * 100.0 - 1e-10).ceil() as i32)
+                    .max(bid + 1)
+                    .min(99)
             };
-            if let Some(action) = self
-                .sell(
-                    t,
-                    token,
-                    OrderType::Gtx,
-                    Role::TakeProfit,
-                    raw,
-                    f64::INFINITY,
-                )
-                .and_then(send)
-            {
-                return Some(action);
+            if let Some(o) = self.sell(
+                t,
+                token,
+                OrderType::Gtx,
+                Role::TakeProfit,
+                raw,
+                f64::INFINITY,
+            ) {
+                if !reversal
+                    && resting(token).is_some_and(|r| {
+                        r.order.role == Role::TakeProfit
+                            && r.order.side == o.side
+                            && (r.order.price_c - o.price_c).abs() == 1
+                            && now - r.sent_at < self.cfg.tp_reprice_ms as i64 * 1_000
+                    })
+                {
+                    continue;
+                }
+                if let Some(action) = send(o) {
+                    return Some(action);
+                }
             }
         }
         if exposure
-            && (0.0075..0.0105).contains(&s.s500.abs())
+            && s.s500.abs() >= 0.0075
             && sign * s.s250 > 0.0
             && sign * imbalance > -0.10
             && now >= self.shield_until[usize::from(!bullish)]
@@ -849,6 +891,7 @@ mod tests {
             dyn_l1_frac: 0.5,
             max_spread_open: 0.03,
             tp_base: 0.018,
+            tp_reprice_ms: 250,
             daily_loss_limit: 25.0,
             fee_soft: 4.0,
             fee_hard: 6.0,
@@ -955,28 +998,112 @@ mod tests {
         }
         let x = s.signal.unwrap();
         let mid = 0.505;
-        let delta = (-0.5 * norm_inv(mid).powi(2)).exp()
-            / (std::f64::consts::TAU.sqrt() * 0.00028 * 889_f64.sqrt());
-        assert!((x.s250 - delta * (100.020 / 100.015_f64).ln()).abs() < 1e-12);
-        assert!((x.s500 - delta * (100.020 / 100.010_f64).ln()).abs() < 1e-12);
-        assert!((x.s1000 - delta * (100.020 / 100.0_f64).ln()).abs() < 1e-12);
+        let z = norm_inv(mid);
+        let delta =
+            (-0.5 * z * z).exp() / (std::f64::consts::TAU.sqrt() * 0.00028 * 889_f64.sqrt());
+        assert_eq!(
+            x.s250.to_bits(),
+            (delta * (100.020 / 100.015_f64).ln()).to_bits()
+        );
+        assert_eq!(
+            x.s500.to_bits(),
+            (delta * (100.020 / 100.010_f64).ln()).to_bits()
+        );
+        assert_eq!(
+            x.s1000.to_bits(),
+            (delta * (100.020 / 100.0_f64).ln()).to_bits()
+        );
         assert_eq!(x.drift, 0.0);
-        // Verify OS timer jitter around 50ms boundaries never clears the ring buffer
-        let mut s_jit = Strategy::new(cfg());
-        for i in 0..=25 {
-            let jitter = if i % 2 == 0 { 1_500 } else { -1_500 };
-            let now = 10 * SEC + i * TICK_US + jitter;
-            s_jit.deribit(now, 100.0 + (i as f64) * 0.01, 0.0);
-            let t = input(now);
-            s_jit.tick(&t);
-        }
-        assert!(s_jit.signal.is_some());
-        assert!(s_jit.signal.unwrap().s500 > 0.0);
         assert!((x.fair - (mid + 1.15 * x.s500 + 0.45 * x.s250)).abs() < 1e-12);
         let mut t = input(11 * SEC + TICK_US);
         t.slot_s = 11;
         s.tick(&t);
         assert!(s.signal.is_none());
+    }
+
+    #[test]
+    fn live_signal_recomputes_within_sampling_interval_and_keeps_history_bounded() {
+        let mut s = Strategy::new(cfg());
+        let now = 12 * SEC;
+        for at in (now - SEC..=now).step_by(TICK_US as usize) {
+            s.deribit(at, 100.0, 0.0);
+            s.tick(&input(at));
+        }
+        assert_eq!(s.signal.unwrap().s500, 0.0);
+        for (elapsed, px, poly, samples) in [
+            (0, 100.1, 0.51, 21),
+            (9_999, 100.2, 0.52, 21),
+            (10_000, 100.3, 0.53, 22),
+        ] {
+            let at = now + elapsed;
+            s.deribit(at, px, 0.0);
+            let mut t = input(at);
+            t.top[0] = top((poly * 100.0) as i32 - 1, (poly * 100.0) as i32 + 1, 20.0);
+            s.tick(&t);
+            let x = s.signal.unwrap();
+            assert_eq!(x.mid, poly);
+            assert!((x.drift - (poly - 0.505)).abs() < 1e-12);
+            let rem = (t.end_s * SEC - at) as f64 / SEC as f64;
+            let z = norm_inv(poly);
+            let delta =
+                (-0.5 * z * z).exp() / (std::f64::consts::TAU.sqrt() * s.vol.sigma() * rem.sqrt());
+            let expected = delta * (px / 100.0_f64).ln();
+            assert_eq!([x.s250, x.s500, x.s1000], [expected; 3]);
+            assert_eq!(
+                x.fair,
+                (poly + 1.15 * expected + 0.45 * expected + 0.65 * x.drift).clamp(0.01, 0.99)
+            );
+            assert_eq!(s.history.len(), samples);
+        }
+        assert_eq!(
+            s.signal(now + 9_999, 888.0, Some(0.4)).unwrap().fair,
+            s.signal.unwrap().fair
+        );
+        assert_eq!(s.history.back().unwrap().0, now + 10_000);
+        for at in (now + 20_000..=now + 2 * SEC).step_by(10_000) {
+            s.signal(at, 888.0, Some(0.5));
+        }
+        assert_eq!(s.history.len(), 161);
+        assert_eq!(s.history.front().unwrap().0, now + 400_000);
+        assert!(s
+            .signal(now + 2 * SEC + 500_001, 888.0, Some(0.5))
+            .is_none());
+        assert_eq!(s.history.len(), 1);
+        assert!(s.signal(now + 2 * SEC + 510_001, 888.0, None).is_none());
+        assert!(s.history.is_empty());
+        s.signal(now + 3 * SEC, 888.0, Some(0.5));
+        assert_eq!(s.history.len(), 1);
+        assert!(s.signal(now + 4 * SEC, 888.0, Some(0.5)).is_none());
+        assert!(s.history.is_empty());
+    }
+
+    #[test]
+    fn jittered_history_uses_nearest_at_all_three_lags_and_respects_the_window() {
+        let now = 12 * SEC;
+        for jitter in [-15_000, -5_000, 1_000, 5_000, 15_000] {
+            let mut s = Strategy::new(cfg());
+            for i in 0..20 {
+                let offset = if [0, 10, 15].contains(&i) { jitter } else { 0 };
+                let at = now - SEC + i * TICK_US + offset;
+                s.deribit(at, 100.0 + i as f64, 0.0);
+                assert!(s.signal(at, 888.0, Some(0.5)).is_none());
+            }
+            for (lag, expected) in [(250_000, 115.0), (500_000, 110.0), (SEC, 100.0)] {
+                assert_eq!(s.ago(now, lag), Some((expected, 0.5)), "{jitter}");
+            }
+        }
+        let mut s = Strategy::new(cfg());
+        let target = now - SEC;
+        s.history = [(target - 250_001, 1.0, 0.5), (target + 15_001, 2.0, 0.5)].into();
+        s.deribit(now, 100.0, 0.0);
+        assert!(s.ago(now, SEC).is_none());
+        assert!(s.signal(now, 888.0, Some(0.5)).is_none());
+        s.history = [(target - 250_000, 1.0, 0.5), (target + 15_001, 2.0, 0.5)].into();
+        assert_eq!(s.ago(now, SEC), Some((1.0, 0.5)));
+        s.history = [(target - 5_000, 1.0, 0.5), (target + 5_000, 2.0, 0.5)].into();
+        assert_eq!(s.ago(now, SEC), Some((1.0, 0.5)));
+        s.history = [(target - 5_000, 1.0, 0.5), (target + 4_999, 2.0, 0.5)].into();
+        assert_eq!(s.ago(now, SEC), Some((2.0, 0.5)));
     }
 
     #[test]
@@ -1060,7 +1187,7 @@ mod tests {
         t.fees = 4.0;
         assert_eq!(command(s.decide(&t, 400.0)).size_h, 500);
         t.now += 4 * SEC - 1;
-        assert_eq!(s.decide(&t, 400.0), None);
+        assert_eq!(command(s.decide(&t, 400.0)).role, Role::Entry);
         t.now += 1;
         assert_eq!(command(s.decide(&t, 400.0)).size_h, 500);
         t.fees = 6.0;
@@ -1106,7 +1233,7 @@ mod tests {
             ..rows[0].clone()
         }];
         t.resting = &rows;
-        signal(&mut s, t.now, 0.0);
+        signal(&mut s, t.now, -0.008);
         assert_eq!(s.decide(&t, 400.0), None);
         t.now += 1;
         assert_eq!(
@@ -1150,6 +1277,147 @@ mod tests {
             assert_eq!(
                 (o.token, o.role, o.price_c),
                 (Token::Up, Role::TakeProfit, expected_price)
+            );
+        }
+    }
+
+    #[test]
+    fn entry_cancels_on_directional_fade_before_ttl_even_when_submits_are_blocked() {
+        for (dir, token) in [(1.0, Token::Up), (-1.0, Token::Down)] {
+            let mut t = input(10 * SEC);
+            let rows = [Resting {
+                id: "entry".into(),
+                order: Order {
+                    token,
+                    side: Side::Buy,
+                    role: Role::Entry,
+                    kind: OrderType::Gtx,
+                    price_c: 49,
+                    size_h: 500,
+                },
+                sent_at: t.now - 1_000,
+                remaining: 5.0,
+            }];
+            t.resting = &rows;
+            t.can_submit = false;
+            for fade in [
+                "none", "mid", "s500", "s250", "imb", "quote", "fees", "time", "active",
+            ] {
+                let mut s = Strategy::new(cfg());
+                signal(&mut s, t.now, dir * 0.0075);
+                t.fees = if fade == "fees" { s.cfg.fee_hard } else { 0.0 };
+                let rem = if fade == "time" { 75.0 } else { 400.0 };
+                let signal = s.signal.as_mut().unwrap();
+                match fade {
+                    "none" => s.signal = None,
+                    "mid" => signal.mid = 0.11999,
+                    "s500" => signal.s500 = dir * 0.007499,
+                    "s250" => signal.s250 = 0.0,
+                    "imb" => s.quote.as_mut().unwrap().imb = dir * -0.10,
+                    "quote" => s.quote = None,
+                    _ => {}
+                }
+                assert_eq!(
+                    s.decide(&t, rem),
+                    (fade != "active").then(|| Action::CancelOrder("entry".into())),
+                    "{token:?}: {fade}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn strong_signal_falls_back_to_maker_entry_when_snipe_is_ineligible() {
+        for (dir, token) in [(1.0, Token::Up), (-1.0, Token::Down)] {
+            for block in ["cooldown", "spread", "edge"] {
+                let mut s = Strategy::new(cfg());
+                let mut t = input(10 * SEC);
+                signal(&mut s, t.now, dir * 0.0105);
+                match block {
+                    "cooldown" => s.last_snipe = t.now - 1_199_999,
+                    "spread" => t.top[token as usize] = top(48, 52, 40.0),
+                    "edge" => s.signal.as_mut().unwrap().fair = 0.5,
+                    _ => unreachable!(),
+                }
+                let o = command(s.decide(&t, 400.0));
+                assert_eq!(
+                    (o.role, o.kind, o.token),
+                    (Role::Entry, OrderType::Gtx, token),
+                    "{block}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn take_profit_clamps_to_99_and_skips_gtx_on_a_99_bid() {
+        let mut s = Strategy::new(cfg());
+        let mut t = input(10 * SEC);
+        t.balances[0] = 5.0;
+        signal(&mut s, t.now, 0.0);
+        let sig = s.signal.as_mut().unwrap();
+        sig.mid = 0.985;
+        sig.fair = 0.99;
+        t.top[0] = top(98, 99, 20.0);
+        let o = command(s.decide(&t, 400.0));
+        assert_eq!(
+            (o.role, o.price_c, o.amounts()),
+            (Role::TakeProfit, 99, Some((5_000_000, 4_950_000)))
+        );
+        t.top[0] = Top {
+            bid: Some((99, 20.0)),
+            exact_ask: Some((9_950, 20.0)),
+            ..Top::default()
+        };
+        assert_eq!(s.decide(&t, 400.0), None);
+        t.balances[0] = 2.0;
+        signal(&mut s, t.now, -0.005);
+        assert_eq!(command(s.decide(&t, 400.0)).role, Role::Dust);
+    }
+
+    #[test]
+    fn take_profit_dwell_applies_only_to_a_one_cent_nonreversal_reprice() {
+        for (ms, age, price, role, strength, drift, cancel) in [
+            (250, 249_999, 51, Role::TakeProfit, 0.0, 0.0, false),
+            (250, 250_000, 51, Role::TakeProfit, 0.0, 0.0, true),
+            (5000, 4_999_999, 53, Role::TakeProfit, 0.0, 0.0, false),
+            (0, 0, 51, Role::TakeProfit, 0.0, 0.0, true),
+            (250, 1, 52, Role::TakeProfit, 0.0, 0.0, false),
+            (250, 1, 50, Role::TakeProfit, 0.0, 0.0, true),
+            (250, 1, 51, Role::Unwind, 0.0, 0.0, true),
+            // Reversal and danger bypass the dwell independently.
+            (250, 1, 51, Role::TakeProfit, -0.005, 0.0, true),
+            (250, 1, 51, Role::TakeProfit, 0.0, 0.008, true),
+        ] {
+            let mut s = Strategy::new(Config {
+                tp_reprice_ms: ms,
+                ..cfg()
+            });
+            let mut t = input(10 * SEC);
+            t.balances = [5.0; 2];
+            t.top[1] = Top::default();
+            signal(&mut s, t.now, strength);
+            let sig = s.signal.as_mut().unwrap();
+            sig.fair = 0.50;
+            sig.drift = drift;
+            let rows = [Resting {
+                id: "tp".into(),
+                order: Order {
+                    token: Token::Up,
+                    side: Side::Sell,
+                    kind: OrderType::Gtx,
+                    role,
+                    price_c: price,
+                    size_h: 500,
+                },
+                sent_at: t.now - age,
+                remaining: 5.0,
+            }];
+            t.resting = &rows;
+            assert_eq!(
+                s.decide(&t, 400.0),
+                cancel.then(|| Action::CancelOrder("tp".into())),
+                "{ms}ms, age {age}us, {price}c, {role:?}, strength {strength}, drift {drift}"
             );
         }
     }

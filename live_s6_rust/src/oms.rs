@@ -9,6 +9,7 @@ use std::{
     time::Instant,
 };
 
+use futures_util::future::try_join_all;
 use reqwest::{Client, Method};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -54,7 +55,8 @@ pub struct HttpSample {
 
 #[derive(Clone)]
 pub struct Clob {
-    client: Client,
+    write_client: Client,
+    read_client: Client,
     creds: Option<Arc<Credentials>>,
     restricted: Arc<AtomicBool>,
     health: Option<mpsc::UnboundedSender<HttpSample>>,
@@ -335,8 +337,18 @@ impl Clob {
         creds: Option<Arc<Credentials>>,
         health: Option<mpsc::UnboundedSender<HttpSample>>,
     ) -> Self {
+        Self::with_clients(client.clone(), client, creds, health)
+    }
+
+    pub fn with_clients(
+        write_client: Client,
+        read_client: Client,
+        creds: Option<Arc<Credentials>>,
+        health: Option<mpsc::UnboundedSender<HttpSample>>,
+    ) -> Self {
         Self {
-            client,
+            write_client,
+            read_client,
             creds,
             restricted: Arc::new(AtomicBool::new(false)),
             health,
@@ -382,8 +394,11 @@ impl Clob {
             return Err(Failure::Restricted);
         }
         let result = async {
-            let mut req = self
-                .client
+            let client = match method {
+                Method::GET => &self.read_client,
+                _ => &self.write_client,
+            };
+            let mut req = client
                 .request(method.clone(), format!("{}{path}", self.origin))
                 .query(query);
             if !public {
@@ -558,15 +573,16 @@ impl Clob {
         outstanding: &[String],
     ) -> Result<Reconciliation> {
         let open = self.open_orders(&market.condition_id).await?;
-        let mut looked_up = vec![];
-        for id in outstanding
-            .iter()
-            .filter(|id| !open.iter().any(|o| &o.id == *id))
-        {
-            if let Some(o) = self.lookup(id).await? {
-                looked_up.push(o);
-            }
-        }
+        let looked_up = try_join_all(
+            outstanding
+                .iter()
+                .filter(|id| !open.iter().any(|o| &o.id == *id))
+                .map(|id| self.lookup(id)),
+        )
+        .await?
+        .into_iter()
+        .flatten()
+        .collect();
         // Read balances after order evidence. Never return a mixed partial result.
         let (pusd, up, down) = tokio::try_join!(
             self.balance(None),
@@ -645,6 +661,7 @@ mod tests {
 mod wire_tests {
     use super::*;
     use crate::{clob_auth::mac, gamma::Kind};
+    use std::future::{ready, Future};
     use std::str::FromStr;
     use std::time::Duration;
     use tokio::{
@@ -654,17 +671,48 @@ mod wire_tests {
 
     async fn loopback(
         n: usize,
-        reply: impl Fn(&str, &str, &str) -> (u16, Value) + Send + 'static,
+        reply: impl Fn(&str, &str, &str) -> (u16, Value) + Send + Sync + 'static,
     ) -> (Clob, tokio::task::JoinHandle<Vec<String>>) {
+        let (origin, runner) = wire_peer(n, move |method, url, body, _| {
+            ready(reply(&method, &url, &body))
+        })
+        .await;
+        let mut clob = Clob::new(
+            wire_client("shared"),
+            Some(Arc::new(Credentials::fixture(3))),
+            None,
+        );
+        clob.origin = origin;
+        (clob, runner)
+    }
+
+    fn wire_client(lane: &'static str) -> Client {
+        Client::builder()
+            .no_proxy()
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(3))
+            .user_agent(lane)
+            .build()
+            .unwrap()
+    }
+
+    async fn wire_peer<F, Fut>(n: usize, reply: F) -> (String, tokio::task::JoinHandle<Vec<String>>)
+    where
+        F: Fn(String, String, String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = (u16, Value)> + Send + 'static,
+    {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
+        let reply = Arc::new(reply);
         let runner = tokio::spawn(async move {
-            let mut seen = vec![];
+            let mut workers = Vec::new();
             for _ in 0..n {
                 let (mut io, _) = tokio::time::timeout(Duration::from_secs(4), listener.accept())
                     .await
                     .unwrap()
                     .unwrap();
+                let reply = reply.clone();
+                workers.push(tokio::spawn(async move {
                 let mut bytes = vec![];
                 let mut buf = [0; 4096];
                 let (header_end, len);
@@ -697,36 +745,36 @@ mod wire_tests {
                     h.lines()
                         .filter_map(|l| l.split_once(':'))
                         .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                        .unwrap()
-                        .1
-                        .trim()
+                        .map(|(_, value)| value.trim())
                 };
-                let stamp = get("POLY_TIMESTAMP").parse::<i64>().unwrap();
                 let path = url.split_once('?').map_or(url, |(p, _)| p);
-                assert_eq!(
-                    get("POLY_SIGNATURE"),
-                    mac(&[1], stamp, &Method::from_str(method).unwrap(), path, body)
-                );
-                assert_eq!(
-                    get("POLY_ADDRESS"),
-                    "0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf"
-                );
-                seen.push(format!("{method} {path}"));
-                let (status, json) = reply(method, url, body);
+                if path == "/book" {
+                    assert_eq!(get("POLY_SIGNATURE"), None);
+                } else {
+                    let stamp = get("POLY_TIMESTAMP").unwrap().parse::<i64>().unwrap();
+                    assert_eq!(
+                        get("POLY_SIGNATURE").unwrap(),
+                        mac(&[1], stamp, &Method::from_str(method).unwrap(), path, body)
+                    );
+                    assert_eq!(
+                        get("POLY_ADDRESS"),
+                        Some("0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf")
+                    );
+                }
+                let seen = format!("{method} {path}");
+                let (status, json) = reply(method.into(), url.into(), body.into(), get("user-agent").unwrap().into()).await;
                 let s = json.to_string();
                 io.write_all(format!("HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{s}",s.len()).as_bytes()).await.unwrap();
+                seen
+                }));
+            }
+            let mut seen = Vec::new();
+            for worker in workers {
+                seen.push(worker.await.unwrap());
             }
             seen
         });
-        let client = Client::builder()
-            .no_proxy()
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(3))
-            .build()
-            .unwrap();
-        let mut clob = Clob::new(client, Some(Arc::new(Credentials::fixture(3))), None);
-        clob.origin = format!("http://{address}");
-        (clob, runner)
+        (format!("http://{address}"), runner)
     }
 
     fn order(id: &str, status: &str) -> Value {
@@ -798,6 +846,131 @@ mod wire_tests {
         assert_eq!(snapshot.open.len(), 2);
         assert_eq!(snapshot.looked_up[0].state, State::Canceled);
         assert_eq!(peer.await.unwrap().len(), 7);
+    }
+
+    #[tokio::test]
+    async fn dedicated_clients_route_all_methods_and_writes_finish_during_parallel_lookups() {
+        let ids = ["11", "22", "33", "44"].map(|hex| format!("0x{}", hex.repeat(32)));
+        let server_ids = ids.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Barrier::new(4));
+        let (origin, peer) = wire_peer(12, {
+            let (started, release) = (started.clone(), release.clone());
+            move |method, url, body, lane| {
+                let (started, release, ids) =
+                    (started.clone(), release.clone(), server_ids.clone());
+                async move {
+                    assert_eq!(lane, if method == "GET" { "reader" } else { "writer" });
+                    let path = url.split_once('?').map_or(url.as_str(), |(p, _)| p);
+                    match (method.as_str(), path) {
+                        ("GET", "/book") => (200, json!({"asset_id": "11"})),
+                        ("GET", "/auth/ban-status/closed-only") => {
+                            (200, json!({"closed_only":false}))
+                        }
+                        ("GET", "/data/orders") => (
+                            200,
+                            json!({"data":[order(&ids[0], "LIVE")],"next_cursor":"LTE="}),
+                        ),
+                        ("GET", "/balance-allowance") => (200, json!({"balance":"5000000"})),
+                        ("GET", path) if path.starts_with("/data/order/") => {
+                            let id = path.trim_start_matches("/data/order/");
+                            assert!(ids[1..].iter().any(|expected| expected == id));
+                            started.notify_one();
+                            // No lookup may complete until all three reach the server and the writes finish.
+                            release.wait().await;
+                            if id == ids[2] {
+                                (404, json!({}))
+                            } else {
+                                (200, order(id, "CANCELED"))
+                            }
+                        }
+                        ("POST", "/order") => {
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&body).unwrap()["orderType"],
+                                "GTC"
+                            );
+                            (
+                                200,
+                                json!({"success":true,"orderID":ids[0],"status":"live"}),
+                            )
+                        }
+                        ("DELETE", "/order") => {
+                            assert_eq!(
+                                serde_json::from_str::<Value>(&body).unwrap()["orderID"],
+                                ids[0]
+                            );
+                            (200, json!({"canceled":[ids[0]],"not_canceled":{}}))
+                        }
+                        ("DELETE", "/cancel-all") => {
+                            (200, json!({"canceled":[],"not_canceled":{}}))
+                        }
+                        _ => panic!("unexpected request {method} {url}"),
+                    }
+                }
+            }
+        })
+        .await;
+        let creds = Arc::new(Credentials::fixture(3));
+        let mut clob = Clob::with_clients(
+            wire_client("writer"),
+            wire_client("reader"),
+            Some(creds.clone()),
+            None,
+        );
+        clob.origin = origin;
+        let market = Market {
+            kind: Kind::Btc15m,
+            slot_s: 0,
+            slug: "slot".into(),
+            condition_id: "market".into(),
+            up_token: "11".into(),
+            down_token: "22".into(),
+            neg_risk: false,
+            tick_size: 0.01,
+            min_size: 5.0,
+            end_ts_s: 900,
+        };
+        let signed = creds
+            .sign_order(
+                crate::clob_auth::WireOrder {
+                    token_id: "11",
+                    side: Side::Buy,
+                    order_type: crate::clob_auth::OrderType::Gtx,
+                    maker_amount: 2_500_000,
+                    taker_amount: 5_000_000,
+                    neg_risk: false,
+                },
+                1795342000000,
+            )
+            .unwrap();
+        assert_eq!(clob.book("11").await.unwrap()["asset_id"], "11");
+        clob.closed_only().await.unwrap();
+        let r = tokio::time::timeout(Duration::from_secs(5), async {
+            let (snapshot, ()) = tokio::join!(clob.reconcile(&market, &ids), async {
+                started.notified().await;
+                let posted = clob.submit(&signed, Side::Buy).await.unwrap().value;
+                assert_eq!(posted.id, ids[0]);
+                assert_eq!(
+                    clob.cancel(&posted.id).await.unwrap().value.canceled,
+                    [ids[0].clone()]
+                );
+                clob.cancel_all().await.unwrap();
+                release.wait().await;
+            });
+            snapshot.unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(r.open[0].id, ids[0]);
+        assert_eq!(
+            r.looked_up
+                .iter()
+                .map(|x| x.id.as_str())
+                .collect::<Vec<_>>(),
+            [&ids[1], &ids[3]]
+        );
+        assert_eq!((r.pusd, r.balances), (5.0, [5.0; 2]));
+        assert_eq!(peer.await.unwrap().len(), 12);
     }
 
     #[tokio::test]

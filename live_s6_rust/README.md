@@ -51,6 +51,8 @@ Start live only after verifying the wallet's collateral and approvals and runnin
 poly_s6_probe live-trade --paper=false --duration-sec 900 --out-dir micro-live
 ```
 
+`--tp-reprice-ms` sets the minimum order age before a one-cent take-profit reprice (default 250 ms, range 0–5000; 0 disables). Larger moves and safety cancels are immediate.
+
 - `live_orders.csv` records order actions, match evidence, RTT, signal, exact L1 prices and quantities, and inventory. `live_markets.csv` records activity and realized trading P&L, including a partial market row when the process stops mid-slot.
 - `live_summary.json` records the stop reason, cancel-all outcome, and last inventory. A cancel acknowledgement does not settle matched trades. P&L uses estimated strategy fees and conservatively values unpriced executions at their limits. The daily risk limit counts remaining inventory cost at risk; it does not credit unverified settlement or redemption.
 - A remaining `.session.lock` means the process did not certify clean shutdown. Before removing it, confirm the process is stopped, reconcile reported IDs and account balances, cancel any outstanding orders, and check the saved daily risk state. Use a service supervisor, synchronized clock, and separate operator access to cancel orders if the host is unavailable.

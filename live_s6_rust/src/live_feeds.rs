@@ -34,6 +34,7 @@ const MARKET_WS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/market";
 const USER_WS: &str = "wss://ws-subscriptions-clob.polymarket.com/ws/user";
 const DERIBIT: &str = "wss://www.deribit.com/ws/api/v2";
 const MARKET_BOOK_RESYNC: Duration = Duration::from_millis(600);
+const MARKET_PROBE: Duration = Duration::from_millis(900);
 
 #[derive(Debug)]
 struct MarketBookResync;
@@ -396,6 +397,10 @@ pub enum Event {
         top: [Top; 2],
         ready: bool,
     },
+    PolyAlive {
+        at: i64,
+        slot: i64,
+    },
     User(UserEvent),
     UserOnline(i64, i64),
     Offline(Lane, i64),
@@ -603,11 +608,13 @@ async fn poly_connected(
     } else {
         std::array::from_fn(|_| Book::default())
     };
-    let mut ping = time::interval_at(
-        time::Instant::now() + Duration::from_secs(10),
-        Duration::from_secs(10),
-    );
-    ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let ping_period = if user {
+        Duration::from_secs(10)
+    } else {
+        MARKET_PROBE
+    };
+    let ping = time::sleep(ping_period);
+    tokio::pin!(ping);
     let mut unready_since = None;
     let idle = time::sleep(Duration::from_secs(35));
     tokio::pin!(idle);
@@ -624,12 +631,17 @@ async fn poly_connected(
                     active = next;
                     books = active.books.clone();
                     unready_since = None;
-                    if user { text(&mut s,"PING".into()).await?; }
+                    if user {
+                        text(&mut s,"PING".into()).await?;
+                    } else {
+                        ping.as_mut().reset(time::Instant::now() + MARKET_PROBE);
+                    }
                 }
             }
-            _ = ping.tick() => {
+            _ = &mut ping => {
                 // Polymarket /ws/market and /ws/user both accept plain text PING -> PONG.
                 text(&mut s,"PING".into()).await?;
+                ping.as_mut().reset(time::Instant::now() + ping_period);
             }
             _ = &mut idle => bail!("stream idle"),
             _ = async {
@@ -641,9 +653,19 @@ async fn poly_connected(
                 let at = unix_us();
                 idle.as_mut().reset(time::Instant::now()+Duration::from_secs(35));
                 let pong = matches!(&frame,Some(Ok(Message::Text(msg))) if msg.eq_ignore_ascii_case("PONG"));
-                if user && pong && confirmed_slot != Some(active.market.slot_s) {
-                    confirmed_slot = Some(active.market.slot_s);
-                    tx.emit(Event::UserOnline(active.market.slot_s,at))?;
+                if pong {
+                    if user {
+                        if confirmed_slot != Some(active.market.slot_s) {
+                            confirmed_slot = Some(active.market.slot_s);
+                            tx.emit(Event::UserOnline(active.market.slot_s,at))?;
+                        }
+                    } else {
+                        ping.as_mut().reset(time::Instant::now() + MARKET_PROBE);
+                        if books.iter().all(Book::ready) {
+                            tx.emit(Event::PolyAlive { at, slot: active.market.slot_s })?;
+                        }
+                    }
+                    continue;
                 }
                 let Some(v) = read(&mut s,frame).await? else { continue; };
                 if user {
@@ -664,6 +686,7 @@ async fn poly_connected(
                     let ready = books.iter().all(Book::ready);
                     if ready {
                         unready_since = None;
+                        ping.as_mut().reset(time::Instant::now() + MARKET_PROBE);
                     } else {
                         unready_since.get_or_insert_with(time::Instant::now);
                     }
@@ -825,6 +848,160 @@ mod tests {
         );
         assert!(matches!(&rows[2],UserEvent::Trade{id,shares:2.35,failed:false,..} if id==&maker));
         assert!(matches!(&rows[3], UserEvent::Trade { failed: true, .. }));
+    }
+
+    async fn heartbeat_socket(
+        books: [Book; 2],
+        creds: Option<Credentials>,
+    ) -> (
+        WebSocketStream<TcpStream>,
+        mpsc::Receiver<Event>,
+        watch::Sender<Option<Arc<Attachment>>>,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, conn) = tokio::join!(
+            async {
+                let (tcp, _) = listener.accept().await.unwrap();
+                tokio_tungstenite::accept_async(tcp).await.unwrap()
+            },
+            connect_async_tls_with_config(format!("ws://{addr}"), None, true, None)
+        );
+        let (socket, _) = conn.unwrap();
+        let first = Arc::new(Attachment {
+            market: market(),
+            books,
+        });
+        let (data, rx) = mpsc::channel(16);
+        let (control, _ctrl) = mpsc::unbounded_channel();
+        let tx = FeedTx {
+            data,
+            control,
+            restricted: Arc::default(),
+        };
+        let (desired, mut watch) = watch::channel(Some(first.clone()));
+        let reader = tokio::spawn(async move {
+            poly_connected(socket, &tx, &mut watch, creds.as_ref(), first, true).await
+        });
+        (peer, rx, desired, reader)
+    }
+
+    #[tokio::test]
+    async fn quiet_market_sends_plain_text_probe_and_ready_books_emit_poly_alive() {
+        time::timeout(Duration::from_secs(4), async {
+            let m = market();
+            let books = Token::ALL.map(|t| Book::from_rest(&seed(token_id(&m, t)), &m, t).unwrap());
+            let start = time::Instant::now();
+            let (mut peer, mut rx, _desired, reader) = heartbeat_socket(books, None).await;
+            let sub: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(sub["assets_ids"], json!(["11", "22"]));
+            // A batched book frame suppresses the first scheduled silence probe.
+            let frame = json!([{"event_type":"best_bid_ask","asset_id":"11","timestamp":"101",
+                "best_bid":"0.48","best_ask":"0.50"}]);
+            time::sleep(Duration::from_millis(650)).await;
+            peer.send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+            assert!(matches!(
+                rx.recv().await,
+                Some(Event::Poly { ready: true, .. })
+            ));
+            assert!(time::timeout(Duration::from_millis(500), peer.next())
+                .await
+                .is_err());
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Text("PING".into())
+            );
+            assert!(start.elapsed() >= Duration::from_millis(900));
+            assert!(
+                rx.try_recv().is_err(),
+                "PING alone must not refresh freshness"
+            );
+            time::sleep(Duration::from_millis(550)).await;
+            peer.send(Message::Text("PONG".into())).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(Event::PolyAlive { at, slot: 0 }) if at > 0));
+            assert!(time::timeout(Duration::from_millis(500), peer.next())
+                .await
+                .is_err());
+            peer.close(None).await.unwrap();
+            assert!(reader.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn market_pong_does_not_certify_any_unready_book() {
+        time::timeout(Duration::from_secs(4), async {
+            let m = market();
+            let up = Book::from_rest(&seed("11"), &m, Token::Up).unwrap();
+            let down = Book::from_rest(&seed("22"), &m, Token::Down).unwrap();
+            let mut crossed = down.clone();
+            crossed.bids.set(5_000, 10.0);
+            for invalid in [
+                Book::default(),
+                Book {
+                    agrees: false,
+                    ..down.clone()
+                },
+                Book {
+                    unsupported_grid: true,
+                    ..down.clone()
+                },
+                crossed,
+            ] {
+                let (mut peer, mut rx, _desired, reader) =
+                    heartbeat_socket([up.clone(), invalid], None).await;
+                peer.next().await.unwrap().unwrap(); // subscription
+                peer.send(Message::Text("PONG".into())).await.unwrap();
+                // In-order barrier: if the invalid PONG emitted anything, it would arrive first.
+                let mut update = seed("11");
+                update["event_type"] = json!("book");
+                peer.send(Message::Text(update.to_string().into()))
+                    .await
+                    .unwrap();
+                assert!(matches!(
+                    rx.recv().await,
+                    Some(Event::Poly { ready: false, .. })
+                ));
+                peer.close(None).await.unwrap();
+                assert!(reader.await.unwrap().is_err());
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_pong_confirms_subscription_without_market_heartbeat_or_900ms_probe() {
+        time::timeout(Duration::from_secs(4), async {
+            let m = market();
+            let books = Token::ALL.map(|t| Book::from_rest(&seed(token_id(&m, t)), &m, t).unwrap());
+            let (mut peer, mut rx, _desired, reader) =
+                heartbeat_socket(books, Some(Credentials::fixture(3))).await;
+            let sub: Value =
+                serde_json::from_slice(&peer.next().await.unwrap().unwrap().into_data()).unwrap();
+            assert_eq!(sub["markets"], json!(["cond"]));
+            assert_eq!(
+                peer.next().await.unwrap().unwrap(),
+                Message::Text("PING".into())
+            );
+            peer.send(Message::Text("PONG".into())).await.unwrap();
+            assert!(matches!(rx.recv().await, Some(Event::UserOnline(0, _))));
+            assert!(time::timeout(Duration::from_millis(1_100), peer.next())
+                .await
+                .is_err());
+            assert!(rx.try_recv().is_err());
+            peer.close(None).await.unwrap();
+            assert!(reader.await.unwrap().is_err());
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

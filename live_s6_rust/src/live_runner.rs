@@ -47,6 +47,9 @@ pub struct Args {
     /// Base take-profit offset in pUSD (0.001 to 0.10, inclusive).
     #[arg(long, default_value_t = 0.018)]
     tp_base: f64,
+    /// Minimum age in ms before repricing a take-profit by one cent (0 disables).
+    #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(0..=5000))]
+    tp_reprice_ms: u64,
     #[arg(long, default_value_t = 25.0)]
     daily_loss_limit: f64,
     #[arg(long, default_value_t = 4.0)]
@@ -108,6 +111,7 @@ impl Args {
             dyn_l1_frac: self.dyn_l1_frac,
             max_spread_open: self.max_spread_open,
             tp_base: self.tp_base,
+            tp_reprice_ms: self.tp_reprice_ms,
             daily_loss_limit: self.daily_loss_limit,
             fee_soft: self.mkt_fee_soft,
             fee_hard: self.mkt_fee_hard,
@@ -119,6 +123,7 @@ impl Args {
 const R6_US: i64 = 10 * SEC;
 const IOC_US: i64 = 2 * SEC;
 const DAY: i64 = 86_400 * SEC;
+const DATA_CAPACITY: usize = 16_384;
 
 struct Active {
     market: Market,
@@ -139,6 +144,7 @@ struct Active {
     reject_backoff_until: i64,
     epoch: u64,
     last_trade: Option<i64>,
+    pending_buy_settle: bool,
     last_rest: i64,
     buy_fee_tol: [f64; 2],
     depth: PaperDepth,
@@ -171,6 +177,7 @@ impl Active {
             reject_backoff_until: 0,
             epoch: 0,
             last_trade: None,
+            pending_buy_settle: false,
             last_rest: 0,
             buy_fee_tol: [0.0; 2],
             depth,
@@ -235,6 +242,13 @@ async fn wait_job<T>(job: &mut Option<JoinHandle<T>>) -> Result<T> {
         Some(h) => h.await.context("live worker failed"),
         None => pending().await,
     }
+}
+
+enum Wake {
+    Data(Event),
+    Write(Result<WriteReply>),
+    Read(Result<ReadReply>),
+    Timer,
 }
 
 struct Reports<'a> {
@@ -762,7 +776,7 @@ impl Engine<'_> {
                 if let Some(a) = self.active.as_mut().filter(|a| a.market.slot_s == slot) {
                     if at >= self.last_offline[Lane::Market as usize] {
                         self.events[1] += 1;
-                        // Never nuke the 50ms signal ring or impose a 5s blackout on a 1ms
+                        // Never clear signal history or impose a 5s blackout on a 1ms
                         // multi-frame WS delta; let the 2s R4 staleness guard trip only if
                         // the book stays genuinely unready.
                         if ready {
@@ -771,6 +785,15 @@ impl Engine<'_> {
                             a.depth.observe(top);
                         }
                     }
+                }
+            }
+            Event::PolyAlive { at, slot } => {
+                if let Some(a) = self.active.as_mut().filter(|a| {
+                    a.market.slot_s == slot
+                        && at >= self.last_offline[Lane::Market as usize]
+                        && a.poly_at.is_some()
+                }) {
+                    a.poly_at = Some(at);
                 }
             }
             Event::UserOnline(slot, stamp) => {
@@ -895,12 +918,17 @@ impl Engine<'_> {
         }
         a.epoch += 1;
         if !self.paper && shares > 0.0 {
-            if order.side == Side::Buy && order.kind == OrderType::Fak {
-                a.buy_fee_tol[order.token as usize] += shares * 0.06 + 0.01;
-            }
-            a.ready = false;
             a.last_trade = Some(now);
-            a.reconcile_at = now + 350_000;
+            a.reconcile_at = now + 200_000;
+            if order.side == Side::Buy {
+                a.pending_buy_settle = true;
+                if order.kind == OrderType::Fak {
+                    a.buy_fee_tol[order.token as usize] += shares * 0.06 + 0.01;
+                }
+            }
+            if a.pending_buy_settle || a.orders.values().any(|o| o.verify) {
+                a.ready = false;
+            }
         }
         if a.inventory.shares.iter().any(|v| *v < -1e-6) {
             self.fatal = Some("inventory_became_negative");
@@ -1143,11 +1171,26 @@ impl Engine<'_> {
                 self.risk.carry = None;
             }
         } else if !a.inventory.balances_match_tol(actual, a.buy_fee_tol) {
-            // Balances may settle on Polygon several seconds after the CLOB match.
-            // Never re-credit an executed sell or open new inventory while REST and match ledgers disagree.
-            a.ready = false;
-            a.reconcile_at = now + 500_000;
-            if a.orphans.is_empty() && a.last_trade.is_none_or(|t| now - t > 35 * SEC) {
+            let recent_trade = |window| a.last_trade.is_some_and(|t| now - t <= window);
+            a.reconcile_at = now
+                + if recent_trade(5 * SEC) {
+                    150_000
+                } else {
+                    500_000
+                };
+            // A recently matched sell can leave excess settled shares. Keep the
+            // lower local position and cap spendable cash at both ledgers in tick().
+            let sell_settling = !a.pending_buy_settle
+                && actual.shares[0] + 1e-6 >= a.inventory.shares[0]
+                && actual.shares[1] + 1e-6 >= a.inventory.shares[1]
+                && recent_trade(10 * SEC)
+                && a.orphans.is_empty()
+                && !a.orders.values().any(|o| o.verify);
+            a.ready = sell_settling && self.user_slot == Some(a.market.slot_s);
+            if !sell_settling
+                && a.orphans.is_empty()
+                && a.last_trade.is_none_or(|t| now - t > 35 * SEC)
+            {
                 self.fatal = Some("R6_inventory_mismatch");
             }
             return self.log(
@@ -1157,12 +1200,17 @@ impl Engine<'_> {
                 None,
                 "reconcile_inventory_pending",
                 None,
-                "no submits while settled balance disagrees",
+                if sell_settling {
+                    "recent sell settling; keeping local position"
+                } else {
+                    "no submits while settled balance disagrees"
+                },
             );
         } else {
             a.inventory = actual;
             a.buy_fee_tol = [0.0; 2];
         }
+        a.pending_buy_settle = false;
         a.ready = self.user_slot == Some(a.market.slot_s)
             && !a.orders.values().any(|x| x.verify)
             && a.orphans.is_empty();
@@ -1559,6 +1607,47 @@ impl Engine<'_> {
         Ok(())
     }
 
+    /// Coalesce queued inputs before acting. Heartbeats alone only update freshness.
+    fn evaluate(
+        &mut self,
+        wake: Wake,
+        data: &mut mpsc::Receiver<Event>,
+        now: impl Fn() -> i64,
+    ) -> Result<Option<&'static str>> {
+        let is_decision_input = |event: &Event| {
+            matches!(
+                event,
+                Event::Deribit { .. } | Event::Poly { .. } | Event::User(_)
+            )
+        };
+        let mut evaluate = true;
+        match wake {
+            Wake::Data(event) => {
+                evaluate = is_decision_input(&event);
+                self.book_event(event, now())?;
+            }
+            Wake::Write(reply) => {
+                self.write = None;
+                self.write_reply(reply?, now())?;
+            }
+            Wake::Read(reply) => {
+                self.read = None;
+                self.read_reply(reply?, now())?;
+            }
+            Wake::Timer => {}
+        }
+        for _ in 0..DATA_CAPACITY {
+            let Ok(event) = data.try_recv() else { break };
+            evaluate |= is_decision_input(&event);
+            self.book_event(event, now())?;
+        }
+        if evaluate {
+            self.tick(now())
+        } else {
+            Ok(None)
+        }
+    }
+
     fn tick(&mut self, now: i64) -> Result<Option<&'static str>> {
         if self.restricted || self.clob.restricted() {
             return Ok(Some("R8_restricted"));
@@ -1582,7 +1671,6 @@ impl Engine<'_> {
             let live_ready = self.user_slot == Some(a.market.slot_s)
                 && a.orphans.is_empty()
                 && self.write.is_none()
-                && self.read.is_none()
                 && self.force_cancel.is_none()
                 && now - a.last_rest < 2 * R6_US;
             let input = Tick {
@@ -1592,7 +1680,12 @@ impl Engine<'_> {
                 poly_at: a.poly_at,
                 top: a.top,
                 balances: a.inventory.shares,
-                pusd: a.inventory.pusd,
+                pusd: if self.paper {
+                    a.inventory.pusd
+                } else {
+                    a.settled
+                        .map_or(a.inventory.pusd, |s| a.inventory.pusd.min(s.pusd))
+                },
                 fees: t.fees,
                 daily_pnl: self.risk.available_pnl() + t.realized - t.open_cost,
                 resting: &resting,
@@ -1817,7 +1910,8 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
     };
-    let client = http_client(Duration::from_secs(2))?;
+    let write_http = http_client(Duration::from_secs(2))?;
+    let read_http = http_client(Duration::from_secs(2))?;
     let (audit, mut risk) = match Audit::start(args.out_dir.clone(), args.paper) {
         Ok(start) => start,
         Err(err) => {
@@ -1830,7 +1924,12 @@ pub async fn run(args: Args) -> Result<()> {
     let started = unix_us();
     risk.change_day(started.div_euclid(DAY));
     let (health_tx, mut health) = mpsc::unbounded_channel();
-    let clob = Clob::new(client.clone(), creds.clone(), Some(health_tx));
+    let clob = Clob::with_clients(
+        write_http,
+        read_http.clone(),
+        creds.clone(),
+        Some(health_tx),
+    );
     let mut strategy = Strategy::new(cfg);
     for &(p, v) in &risk.completed {
         strategy.close_market(p, v);
@@ -1885,7 +1984,7 @@ pub async fn run(args: Args) -> Result<()> {
     };
 
     let (market_tx, mut markets) = watch::channel(None);
-    let (data, mut data_rx) = mpsc::channel(16_384);
+    let (data, mut data_rx) = mpsc::channel(DATA_CAPACITY);
     let (control, mut control_rx) = mpsc::unbounded_channel();
     let tx = FeedTx {
         data,
@@ -1946,7 +2045,7 @@ pub async fn run(args: Args) -> Result<()> {
                 return Ok(fatal);
             }
         }
-        tasks.spawn(discover(client, clob.clone(), market_tx));
+        tasks.spawn(discover(read_http, clob.clone(), market_tx));
         tasks.spawn(live_feeds::run(
             Lane::Deribit,
             tx.clone(),
@@ -1979,24 +2078,25 @@ pub async fn run(args: Args) -> Result<()> {
                     if h.restricted { return Ok("R8_restricted"); }
                     e.strategy.observe_http(unix_us(), h.failed, h.rtt_ms);
                 }
-                rr = wait_job(&mut e.write) => { e.write = None; e.write_reply(rr?,unix_us())?; }
-                rr = wait_job(&mut e.read) => { e.read = None; e.read_reply(rr?,unix_us())?; }
+                rr = wait_job(&mut e.write) => {
+                    if let Some(why) = e.evaluate(Wake::Write(rr), &mut data_rx, unix_us)? { return Ok(why); }
+                }
+                rr = wait_job(&mut e.read) => {
+                    if let Some(why) = e.evaluate(Wake::Read(rr), &mut data_rx, unix_us)? { return Ok(why); }
+                }
                 changed = markets.changed() => {
                     changed.context("market discovery stopped")?;
                     e.pending_attach = markets.borrow_and_update().clone();
                     e.apply_attach(unix_us())?;
                 }
                 _ = tick.tick() => {
-                    // Drain already-received quotes before evaluating the 50 ms tick.
-                    for _ in 0..16_384 {
-                        let Ok(msg) = data_rx.try_recv() else { break; };
-                        e.book_event(msg,unix_us())?;
-                    }
-                    if let Some(why) = e.tick(unix_us())? { return Ok(why); }
+                    if let Some(why) = e.evaluate(Wake::Timer, &mut data_rx, unix_us)? { return Ok(why); }
                     e.notify_digest();
                 }
                 _ = flush.tick() => audit.flush()?,
-                Some(event) = data_rx.recv() => e.book_event(event,unix_us())?,
+                Some(event) = data_rx.recv() => {
+                    if let Some(why) = e.evaluate(Wake::Data(event), &mut data_rx, unix_us)? { return Ok(why); }
+                }
                 Some(done) = tasks.join_next() => {
                     done.context("feed task panicked")?;
                     if clob.restricted() { return Ok("R8_restricted"); }
@@ -2169,6 +2269,7 @@ mod tests {
             dyn_l1_frac: 0.5,
             max_spread_open: 0.03,
             tp_base: 0.018,
+            tp_reprice_ms: 250,
             daily_loss_limit: 25.0,
             fee_soft: 4.0,
             fee_hard: 6.0,
@@ -2246,6 +2347,37 @@ mod tests {
         }
     }
 
+    fn warm_strategy(e: &mut Engine<'_>, now: i64) {
+        e.active.as_mut().unwrap().reconcile_at = now + R6_US;
+        for at in (now - 5 * SEC..=now).step_by(TICK_US as usize) {
+            e.active.as_mut().unwrap().poly_at = Some(at);
+            e.strategy.deribit(at, 90_000.0, 0.0);
+            assert_eq!(e.tick(at).unwrap(), None);
+        }
+        assert!(e.strategy.signal.is_some());
+    }
+
+    fn recon_reply(epoch: u64, pusd: f64, balances: [f64; 2]) -> ReadReply {
+        ReadReply::Recon {
+            slot: 0,
+            epoch,
+            result: Ok(Reconciliation {
+                pusd,
+                balances,
+                open: vec![],
+                looked_up: vec![],
+            }),
+        }
+    }
+
+    fn deribit(at: i64, mid: f64) -> Event {
+        Event::Deribit {
+            at,
+            mid,
+            imbalance: 0.0,
+        }
+    }
+
     #[test]
     fn live_trade_tp_base_validates_price_offset() {
         let config = |flag| {
@@ -2272,6 +2404,220 @@ mod tests {
                 .expect("invalid take-profit offset");
             assert!(err.to_string().contains("--tp-base must be between"));
         }
+    }
+
+    #[test]
+    fn live_trade_tp_reprice_ms_validates_dwell() {
+        let config = |flag| {
+            let cli = crate::Cli::try_parse_from(
+                ["poly_s6_probe", "live-trade"].into_iter().chain(flag),
+            )?;
+            let crate::Command::LiveTrade(args) = cli.command else {
+                unreachable!()
+            };
+            args.config()
+        };
+        assert_eq!(config(None).unwrap().tp_reprice_ms, 250);
+        for (input, expected) in [("--tp-reprice-ms=0", 0), ("--tp-reprice-ms=5000", 5000)] {
+            assert_eq!(config(Some(input)).unwrap().tp_reprice_ms, expected);
+        }
+        for flag in [
+            "--tp-reprice-ms=5001",
+            "--tp-reprice-ms=-1",
+            "--tp-reprice-ms=1.5",
+        ] {
+            assert!(config(Some(flag))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--tp-reprice-ms"));
+        }
+    }
+
+    #[tokio::test]
+    async fn poly_alive_requires_a_ready_book_in_the_active_slot_since_disconnect() {
+        let (audit, cfg, attachment) = fixture(true);
+        let mut e = make_engine(&audit, cfg, &attachment, true);
+        let t = 10 * SEC;
+        let top = e.active.as_ref().unwrap().top;
+        e.book_event(Event::PolyAlive { at: t, slot: 0 }, t)
+            .unwrap();
+        e.book_event(
+            Event::Poly {
+                at: t,
+                slot: 0,
+                top,
+                ready: false,
+            },
+            t,
+        )
+        .unwrap();
+        e.book_event(Event::PolyAlive { at: t, slot: 0 }, t)
+            .unwrap();
+        assert_eq!(e.active.as_ref().unwrap().poly_at, None);
+        e.book_event(
+            Event::Poly {
+                at: t,
+                slot: 0,
+                top,
+                ready: true,
+            },
+            t,
+        )
+        .unwrap();
+        e.book_event(
+            Event::PolyAlive {
+                at: t + SEC,
+                slot: 900,
+            },
+            t + SEC,
+        )
+        .unwrap();
+        assert_eq!(e.active.as_ref().unwrap().poly_at, Some(t));
+        e.book_event(
+            Event::PolyAlive {
+                at: t + SEC,
+                slot: 0,
+            },
+            t + SEC,
+        )
+        .unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert_eq!((a.poly_at, a.top), (Some(t + SEC), top));
+        e.strategy.deribit(t, 90_000.0, 0.0);
+        assert_eq!(
+            e.strategy.stale_feed_reason(t + 2 * SEC + 1, a.poly_at),
+            None
+        );
+
+        let offline = t + 2 * SEC;
+        e.book_event(Event::Offline(Lane::Market, offline), offline)
+            .unwrap();
+        e.book_event(
+            Event::PolyAlive {
+                at: offline + 1,
+                slot: 0,
+            },
+            offline + 1,
+        )
+        .unwrap();
+        assert_eq!(e.active.as_ref().unwrap().poly_at, None);
+        e.book_event(
+            Event::Poly {
+                at: offline,
+                slot: 0,
+                top,
+                ready: true,
+            },
+            offline,
+        )
+        .unwrap();
+        e.book_event(
+            Event::PolyAlive {
+                at: offline - 1,
+                slot: 0,
+            },
+            offline + 1,
+        )
+        .unwrap();
+        assert_eq!(e.active.as_ref().unwrap().poly_at, Some(offline));
+        e.book_event(
+            Event::PolyAlive {
+                at: offline + 1,
+                slot: 0,
+            },
+            offline + 1,
+        )
+        .unwrap();
+        assert_eq!(e.active.as_ref().unwrap().poly_at, Some(offline + 1));
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn data_wake_coalesces_quotes_and_evaluates_without_waiting_for_the_timer() {
+        let (audit, cfg, attachment) = fixture(true);
+        let mut e = make_engine(&audit, cfg, &attachment, true);
+        let t = 15 * SEC;
+        warm_strategy(&mut e, t);
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(deribit(t + 1_000, 90_000.0))
+            .unwrap_or_else(|_| panic!("queue quote"));
+        assert_eq!(
+            e.evaluate(Wake::Data(deribit(t + 1_000, 90_100.0)), &mut rx, || t
+                + 1_000)
+                .unwrap(),
+            None
+        );
+        assert!(
+            e.active.as_ref().unwrap().orders.is_empty(),
+            "must not act on the superseded quote"
+        );
+        assert!(rx.try_recv().is_err());
+
+        let at = t + 2_000;
+        tx.try_send(deribit(at, 90_100.0))
+            .unwrap_or_else(|_| panic!("queue quote"));
+        assert_eq!(
+            e.evaluate(Wake::Data(Event::PolyAlive { at, slot: 0 }), &mut rx, || at)
+                .unwrap(),
+            None
+        );
+        let first = e.active.as_ref().unwrap().orders.values().next().unwrap();
+        assert_eq!((first.order.role, first.at), (Role::Snipe, at));
+
+        e.fatal = Some("test_stop");
+        assert_eq!(
+            e.evaluate(Wake::Data(Event::DeribitAlive { at }), &mut rx, || at)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            e.evaluate(Wake::Timer, &mut rx, || at).unwrap(),
+            Some("test_stop")
+        );
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn user_fill_is_a_decision_input_even_without_new_quotes() {
+        let (audit, cfg, attachment) = fixture(true);
+        let mut e = make_engine(&audit, cfg, &attachment, true);
+        let t = 15 * SEC;
+        warm_strategy(&mut e, t);
+        e.active
+            .as_mut()
+            .unwrap()
+            .orders
+            .insert("buy".into(), Tracked::new(order(OrderType::Fak), t, 0));
+        let (_tx, mut rx) = mpsc::channel(16);
+        e.evaluate(
+            Wake::Data(Event::User(UserEvent::Order {
+                id: "buy".into(),
+                matched: 5.0,
+                state: Some(State::Matched),
+            })),
+            &mut rx,
+            || t + 1_000,
+        )
+        .unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert_eq!(a.inventory.shares, [5.0, 0.0]);
+        let tp = a
+            .orders
+            .values()
+            .find(|o| o.order.role == Role::TakeProfit)
+            .unwrap();
+        assert_eq!(tp.at, t + 1_000);
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
     }
 
     fn cancel_reply(id: &str, confirmed: bool) -> WriteReply {
@@ -2334,8 +2680,8 @@ mod tests {
         let a = e.active.as_ref().unwrap();
         assert_eq!(a.orders[id].accounted.shares, 1.0);
         assert_eq!(a.inventory.shares, [4.0, 0.0]);
-        assert!(!a.ready);
-        assert_eq!(a.reconcile_at, fill_at + 350_000);
+        assert!(a.ready);
+        assert_eq!(a.reconcile_at, fill_at + 200_000);
         audit
             .finish(json!({}), Risk::default(), true)
             .await
@@ -2389,6 +2735,300 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn routine_read_does_not_block_cancel_ack_replacement_and_stale_reads_cannot_apply() {
+        let (audit, cfg, attachment) = fixture(false);
+        let mut e = make_engine(&audit, cfg, &attachment, false);
+        // The engine can sign locally, but the fixture CLOB has no HTTP credentials.
+        e.creds = Some(Arc::new(Credentials::fixture(0)));
+        let t = 15 * SEC;
+        warm_strategy(&mut e, t);
+        e.reconcile_balances(t - R6_US, 100.0, [5.0, 0.0], vec![])
+            .unwrap();
+        let a = e.active.as_mut().unwrap();
+        a.reconcile_at = t;
+        let id = format!("0x{}", "11".repeat(32));
+        let mut old = Tracked::new(take_profit(), t - SEC, 0);
+        old.update(State::Live, 0.0);
+        a.orders.insert(id.clone(), old);
+        let read_epoch = a.epoch;
+        e.reconcile_job(t);
+        assert!(e.read.is_some());
+        assert_eq!(e.active.as_ref().unwrap().reconcile_at, t + R6_US);
+        assert_eq!(e.tick(t).unwrap(), None);
+        // Await the stub's local result but keep its slot occupied until the injected ack.
+        assert!(matches!(
+            wait_job(&mut e.write).await.unwrap(),
+            WriteReply::Cancel {
+                result: Err(Failure::Local),
+                ..
+            }
+        ));
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let ack = t + 1_000;
+        tx.try_send(Event::PolyAlive { at: ack, slot: 0 })
+            .unwrap_or_else(|_| panic!("queue heartbeat"));
+        assert_eq!(
+            e.evaluate(Wake::Write(Ok(cancel_reply(&id, true))), &mut rx, || ack)
+                .unwrap(),
+            None
+        );
+        assert!(e.read.is_some());
+        let a = e.active.as_ref().unwrap();
+        assert_eq!(a.poly_at, Some(ack));
+        assert!(a.ready);
+        assert_eq!(a.orders[&id].state, Some(State::Canceled));
+        let replacement = a
+            .orders
+            .values()
+            .find(|o| o.at == ack)
+            .expect("submitted in the ack wake");
+        assert_eq!(
+            (replacement.order.role, replacement.order.price_c),
+            (Role::TakeProfit, 52)
+        );
+
+        // The write guard rejects even a matching epoch while the replacement is in flight.
+        let current_epoch = a.epoch;
+        e.read_reply(recon_reply(current_epoch, 0.0, [0.0; 2]), ack + 1)
+            .unwrap();
+        assert!(matches!(
+            e.write.take().unwrap().await.unwrap(),
+            WriteReply::Submit {
+                result: Err(Failure::Local),
+                ..
+            }
+        ));
+        // Once the write is done, its epoch still invalidates the original routine read.
+        e.read_reply(recon_reply(read_epoch, 0.0, [0.0; 2]), ack + 2)
+            .unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert_eq!((a.inventory.pusd, a.inventory.shares), (100.0, [5.0, 0.0]));
+        assert_eq!(a.reconcile_at, ack + 100_002);
+        assert!(a.ready);
+        e.read.take().unwrap().await.unwrap();
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn buy_settlement_retries_fast_then_read_reply_submits_tp_using_queued_book() {
+        let (audit, cfg, attachment) = fixture(false);
+        let mut e = make_engine(&audit, cfg, &attachment, false);
+        e.creds = Some(Arc::new(Credentials::fixture(0)));
+        let t = 15 * SEC;
+        warm_strategy(&mut e, t);
+        e.reconcile_balances(t, 100.0, [0.0; 2], vec![]).unwrap();
+        let fill_at = t + 1_000;
+        e.active
+            .as_mut()
+            .unwrap()
+            .orders
+            .insert("buy".into(), Tracked::new(order(OrderType::Fak), t, 0));
+        e.user_event(
+            UserEvent::Order {
+                id: "buy".into(),
+                matched: 5.0,
+                state: Some(State::Matched),
+            },
+            fill_at,
+        )
+        .unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert_eq!(
+            (a.last_trade, a.reconcile_at),
+            (Some(fill_at), fill_at + 200_000)
+        );
+        assert!(a.pending_buy_settle && !a.ready);
+        let epoch = a.epoch;
+        let (tx, mut rx) = mpsc::channel(16);
+        let poll_at = fill_at + 200_000;
+        assert_eq!(
+            e.evaluate(
+                Wake::Read(Ok(recon_reply(epoch, 100.0, [0.0; 2]))),
+                &mut rx,
+                || poll_at
+            )
+            .unwrap(),
+            None
+        );
+        let a = e.active.as_ref().unwrap();
+        assert_eq!(a.reconcile_at, poll_at + 150_000);
+        assert_eq!(a.inventory.shares, [5.0, 0.0]);
+        assert!(a.pending_buy_settle && !a.ready && e.write.is_none());
+        let settled_at = a.reconcile_at;
+        let new_top = [
+            Top {
+                bid: Some((49, 20.0)),
+                ask: Some((50, 12.0)),
+                ..Top::default()
+            },
+            a.top[1],
+        ];
+        tx.try_send(Event::Poly {
+            at: settled_at,
+            slot: 0,
+            top: new_top,
+            ready: true,
+        })
+        .unwrap_or_else(|_| panic!("queue book"));
+        e.read = Some(tokio::spawn(async move {
+            recon_reply(epoch, 97.39, [5.0, 0.0])
+        }));
+        let reply = wait_job(&mut e.read).await;
+        assert_eq!(
+            e.evaluate(Wake::Read(reply), &mut rx, || settled_at)
+                .unwrap(),
+            None
+        );
+        assert!(e.read.is_none());
+        let a = e.active.as_ref().unwrap();
+        assert!(!a.pending_buy_settle && a.ready);
+        assert_eq!(a.buy_fee_tol, [0.0; 2]);
+        let tp = a
+            .orders
+            .values()
+            .find(|o| o.order.role == Role::TakeProfit)
+            .expect("first TP in the reconciliation wake");
+        assert_eq!((tp.at, tp.order.price_c), (settled_at, 50));
+        assert!(matches!(
+            e.write.take().unwrap().await.unwrap(),
+            WriteReply::Submit {
+                result: Err(Failure::Local),
+                ..
+            }
+        ));
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recent_sell_keeps_ordering_enabled_but_cannot_reuse_shares_or_unsettled_cash() {
+        let (audit, cfg, attachment) = fixture(false);
+        let mut e = make_engine(&audit, cfg, &attachment, false);
+        e.creds = Some(Arc::new(Credentials::fixture(0)));
+        let t = 15 * SEC;
+        warm_strategy(&mut e, t);
+        e.reconcile_balances(t, 4.0, [5.0, 0.0], vec![]).unwrap();
+        let mut tp = Tracked::new(take_profit(), t, 0);
+        tp.update(State::Matched, 5.0);
+        e.active.as_mut().unwrap().orders.insert("sell".into(), tp);
+        let fill_at = t + 1_000;
+        e.account("sell", fill_at, "fixture").unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert!(a.ready && !a.pending_buy_settle);
+        assert_eq!(
+            (a.last_trade, a.reconcile_at),
+            (Some(fill_at), fill_at + 200_000)
+        );
+        assert_eq!((a.inventory.pusd, a.inventory.shares), (6.55, [0.0; 2]));
+
+        let poll_at = a.reconcile_at;
+        e.reconcile_balances(poll_at, 4.0, [5.0, 0.0], vec![])
+            .unwrap();
+        let a = e.active.as_ref().unwrap();
+        assert!(a.ready);
+        assert_eq!((a.inventory.pusd, a.inventory.shares), (6.55, [0.0; 2]));
+        assert_eq!(a.reconcile_at, poll_at + 150_000);
+        let (_tx, mut rx) = mpsc::channel(16);
+        assert_eq!(
+            e.evaluate(Wake::Data(deribit(poll_at, 90_100.0)), &mut rx, || poll_at)
+                .unwrap(),
+            None
+        );
+        assert!(
+            e.write.is_none(),
+            "pUSD proceeds are unavailable until settlement"
+        );
+
+        let settled_at = poll_at + 150_000;
+        let epoch = e.active.as_ref().unwrap().epoch;
+        e.evaluate(
+            Wake::Read(Ok(recon_reply(epoch, 6.55, [0.0; 2]))),
+            &mut rx,
+            || settled_at,
+        )
+        .unwrap();
+        assert!(matches!(
+            e.write.take().unwrap().await.unwrap(),
+            WriteReply::Submit {
+                result: Err(Failure::Local),
+                ..
+            }
+        ));
+        let a = e.active.as_ref().unwrap();
+        let buy = a
+            .orders
+            .values()
+            .find(|o| o.order.side == Side::Buy)
+            .unwrap();
+        assert_eq!((buy.at, buy.order.role), (settled_at, Role::Snipe));
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sell_grace_respects_all_safety_gates_and_35s_fatal_boundary() {
+        let (audit, cfg, attachment) = fixture(false);
+        let mut e = make_engine(&audit, cfg, &attachment, false);
+        let t = 15 * SEC;
+        e.reconcile_balances(t, 100.0, [5.0, 1.0], vec![]).unwrap();
+        for (name, shares, since, retry, ready, fatal) in [
+            ("pending buy", [6.0, 1.0], 1_000, 150_000, false, false),
+            ("share deficit", [6.0, 0.9], 1_000, 150_000, false, false),
+            ("orphan", [6.0, 1.0], 1_000, 150_000, false, false),
+            ("verify", [6.0, 1.0], 1_000, 150_000, false, false),
+            ("wrong slot", [6.0, 1.0], 1_000, 150_000, false, false),
+            ("5s", [6.0, 1.0], 5 * SEC, 150_000, true, false),
+            ("after 5s", [6.0, 1.0], 5 * SEC + 1, 500_000, true, false),
+            ("10s", [6.0, 1.0], 10 * SEC, 500_000, true, false),
+            ("after 10s", [6.0, 1.0], 10 * SEC + 1, 500_000, false, false),
+            ("35s", [6.0, 1.0], 35 * SEC, 500_000, false, false),
+            ("after 35s", [6.0, 1.0], 35 * SEC + 1, 500_000, false, true),
+        ] {
+            let a = e.active.as_mut().unwrap();
+            a.last_trade = Some(t);
+            a.pending_buy_settle = name == "pending buy";
+            a.orders.clear();
+            a.orphans.clear();
+            if name == "verify" {
+                a.orders
+                    .insert("unknown".into(), Tracked::new(take_profit(), t, 0));
+            }
+            let orphans = if name == "orphan" {
+                vec!["orphan".into()]
+            } else {
+                vec![]
+            };
+            e.user_slot = Some(if name == "wrong slot" { 900 } else { 0 });
+            let at = t + since;
+            e.reconcile_balances(at, 80.0, shares, orphans).unwrap();
+            let a = e.active.as_ref().unwrap();
+            assert_eq!((a.ready, a.reconcile_at), (ready, at + retry), "{name}");
+            assert_eq!(
+                (a.inventory.pusd, a.inventory.shares),
+                (100.0, [5.0, 1.0]),
+                "{name}"
+            );
+            assert_eq!(e.fatal, fatal.then_some("R6_inventory_mismatch"), "{name}");
+        }
+        assert_eq!(
+            e.tick(t + 35 * SEC + 1).unwrap(),
+            Some("R6_inventory_mismatch")
+        );
+        audit
+            .finish(json!({}), Risk::default(), true)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
